@@ -598,3 +598,14 @@ tbody tr:last-child td { border-bottom: 0; }
 .rules strong { color: var(--text-primary); }
 /* Petunjuk Ctrl+V tidak berlaku di layar sentuh dan menutupi formulir. */
 @media (pointer: coarse) { .paste-bar:not(.paste-bar--flash) { display: none; } }
+
+.toast {
+  position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 60;
+  width: max-content; max-width: calc(100vw - 40px); padding: 14px 20px; border-radius: 22px;
+  background: var(--surface-raised); color: var(--text-primary); border: 1px solid var(--glass-line);
+  box-shadow: var(--shadow-float); font-size: var(--text-sm); font-weight: var(--w-medium);
+}
+.secret {
+  margin: 0 0 20px; padding: 14px; border-radius: var(--radius); background: var(--fill); text-align: center;
+  font-family: var(--font-mono); font-size: var(--text-lg); font-weight: 600; overflow-wrap: anywhere; user-select: all;
+}

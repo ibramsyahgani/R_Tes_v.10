@@ -1,106 +1,70 @@
 /* ================================================================
    Ruang Tes — app.js
-   Single-file SPA. Data lives in localStorage (prototype).
-   In production: auth & storage move to a real backend;
-   webcam snapshots are uploaded to a server/Drive folder.
+   SPA satu berkas. Semua data ada di server (lihat cloud.js);
+   browser peserta hanya menerima soal tanpa kunci jawaban.
    ================================================================ */
 
 'use strict';
 
 /* ────────────────────────────────────────────────────────────
-   DATA LAYER
+   DATA
    ──────────────────────────────────────────────────────────── */
-const DB_KEY = 'ruangtes_db_v4';
+let db = { tests: {}, users: {} };   /* hanya terisi untuk admin */
+let currentUser = null;              /* { id, email, name, role } */
 
-function migrateDB(db) {
-  Object.values(db.tests || {}).forEach(t => {
-    (t.sections || []).forEach(sec => {
-      if (sec.kind !== 'example') sec.kind = 'test';
-      sec.untimed = !!sec.untimed;
-      if (sec.displayMode !== 'all') sec.displayMode = 'single';
-      if (typeof sec.description !== 'string') sec.description = '';
-      (sec.questions || []).forEach(q => {
-        if ((q.type === 'single' || q.type === 'multi') && Array.isArray(q.opts)) {
-          q.opts = q.opts.map(o => (typeof o === 'string') ? { text: o, image: null } : o);
-        }
-      });
-      if (typeof sec.durationSec === 'undefined') {
-        sec.durationSec = (typeof sec.durationMin === 'number' ? sec.durationMin : 10) * 60;
-        delete sec.durationMin;
-      }
-    });
-    if (typeof t.useIqNorm === 'undefined') t.useIqNorm = false;
-    if (!Array.isArray(t.iqNormTable)) t.iqNormTable = [];
-    if (!Array.isArray(t.invited)) t.invited = [];
-  });
-  if (!db.tombstones) db.tombstones = { tests: {}, users: {}, results: {} };
-  if (!db.tombstones.results) db.tombstones.results = {};
-  return db;
-}
-
-function loadDB() {
-  try {
-    const raw = localStorage.getItem(DB_KEY);
-    if (raw) return migrateDB(JSON.parse(raw));
-  } catch (e) { /* ignore */ }
-  return { tests: {}, users: {}, tombstones: { tests: {}, users: {}, results: {} } };
-}
-
-function saveDB() {
-  try { localStorage.setItem(DB_KEY, JSON.stringify(db)); }
-  catch (e) { console.error('Gagal menyimpan data:', e); }
-  if (window.Drive?.state?.connected) Drive.save(db);
-  if (window.Cloud) Cloud.push(db, refreshAfterMerge);
-}
-
-/* Tarik data server lalu gabungkan. Return true bila ada perubahan. */
-async function syncFromCloud() {
-  if (!window.Cloud || !Cloud.state.configured) return false;
-  await Cloud.flush(db);
-  const changed = await Cloud.pull(db);
-  if (changed) {
-    try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch (e) { /* */ }
-  }
+/* Muat ulang data admin. Menghasilkan true bila ada perubahan. */
+async function refreshAdmin() {
+  const next = await Cloud.loadAdmin();
+  const changed = JSON.stringify(next) !== JSON.stringify(db);
+  db = next;
   return changed;
 }
+const LIST_SCREENS = ['adminDashboard', 'adminResults', 'adminParticipants'];
 
-/* Layar daftar aman di-render ulang; layar form/tes tidak boleh terganggu. */
-const LIST_SCREENS = ['home', 'adminDashboard', 'adminResults', 'adminParticipants', 'participantEntry'];
-function refreshAfterMerge() {
-  try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch (e) { /* */ }
+let toastTimer = null;
+function toast(msg) {
+  let el = document.getElementById('toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast'; el.className = 'toast'; el.setAttribute('role', 'alert');
+    document.body.appendChild(el);
+  }
+  el.textContent = msg; el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 6000);
 }
 
-function markDeleted(kind, key) {
-  db.tombstones = db.tombstones || { tests: {}, users: {}, results: {} };
-  db.tombstones[kind] = db.tombstones[kind] || {};
-  db.tombstones[kind][key] = Date.now();
+/* Jalankan aksi ke server dari sebuah tombol: kunci tombolnya, tampilkan error bila gagal. */
+async function act(btn, fn) {
+  btn.disabled = true;
+  try { await fn(); return true; }
+  catch (e) { if (!sessionEnded(e)) toast(Cloud.message(e)); return false; }
+  finally { btn.disabled = false; }
+}
+function sessionEnded(e) {
+  if (e?.code !== 'signed_out') return false;
+  const admin = currentUser?.role === 'admin';
+  currentUser = null;
+  go('authView', { mode: 'login', roleHint: admin ? 'admin' : 'peserta', notice: Cloud.message(e) });
+  return true;
 }
 
-/* Hapus riwayat pengerjaan. items: [{ t, r }]. Foto kamera di Storage ikut dihapus bila bisa. */
-function deleteResults(items) {
-  items.forEach(({ t, r }) => {
-    const i = t.results.indexOf(r);
-    if (i < 0) return;
-    t.results.splice(i, 1);
-    markDeleted('results', `${r.submittedAt}|${r.email}`);
-    window.Cloud?.deleteSnapshots(r.snapshots);
-  });
-  saveDB();
-}
-function clearTombstone(kind, key) {
-  if (db.tombstones?.[kind]) delete db.tombstones[kind][key];
+/* Hapus riwayat pengerjaan beserta fotonya. items: [{ t, r }] */
+async function deleteResults(items) {
+  await Cloud.deleteResults(items.map(x => x.r));
+  const gone = new Set(items.map(x => x.r));
+  items.forEach(({ t }) => { t.results = t.results.filter(x => !gone.has(x)); });
 }
 
-let db = loadDB();
-let currentUser = null; /* { email, name, role } */
-
-/* Sesi bertahan saat halaman dimuat ulang, berakhir saat tab ditutup. Hanya email yang disimpan. */
-const SESSION_KEY = 'ruangtes_session';
-function setUser(u) {
-  currentUser = u ? { email: u.email, name: u.name, role: u.role } : null;
-  try { u ? sessionStorage.setItem(SESSION_KEY, u.email) : sessionStorage.removeItem(SESSION_KEY); } catch (e) { /* */ }
+/* Kata sandi acak tanpa huruf yang mudah tertukar (0/o, 1/l/i) */
+function randomPassword(n = 12) {
+  const ab = 'abcdefghjkmnpqrstuvwxyz23456789', out = [];
+  while (out.length < n) {
+    const b = crypto.getRandomValues(new Uint8Array(1))[0];
+    if (b < 256 - 256 % ab.length) out.push(ab[b % ab.length]);
+  }
+  return out.join('');
 }
-try { const u = db.users[sessionStorage.getItem(SESSION_KEY)]; if (u) setUser(u); } catch (e) { /* */ }
 
 /* ────────────────────────────────────────────────────────────
    THEME
@@ -204,18 +168,10 @@ function participantBadge(pt) {
     : '<span class="badge">belum mulai</span>';
 }
 
-/* Catat peserta yang mulai mengerjakan, baik diundang maupun masuk lewat kode voucher */
-function recordEntry(t) {
-  if (!currentUser || currentUser.role !== 'peserta') return;
-  t.entries = t.entries || [];
-  const via = (t.invited || []).some(i => i.email === currentUser.email) ? 'undangan' : 'kode';
-  const ex = t.entries.find(e => e.email === currentUser.email);
-  if (ex) ex.joinedAt = Date.now();
-  else t.entries.push({ email: currentUser.email, name: currentUser.name, via, joinedAt: Date.now() });
-  saveDB();
+/* Server mencatat jawaban yang masuk setelah waktu bagian habis (lewat toleransi 20 detik). */
+function lateBadge(r) {
+  return r.lateSec > 0 ? ` <span class="badge badge-amber" title="Ada jawaban yang masuk setelah waktu bagian habis">terlambat ${r.lateSec < 90 ? `${r.lateSec} dtk` : `${Math.round(r.lateSec / 60)} mnt`}</span>` : '';
 }
-
-function drivePath(code, date) { return `PsikotesResults/${code}_${date}/`; }
 
 const TYPE_LABEL = {
   single:    'Pilihan ganda — satu jawaban',
@@ -338,7 +294,7 @@ let state = /^\/admin\/?$/.test(location.pathname)
 const root = document.getElementById('app');
 
 const ADMIN_SCREENS     = ['adminDashboard','adminCreateTest','adminTestCreated','adminResults','adminResultDetail','adminParticipants','adminInvite','adminParticipantProfile'];
-const PESERTA_SCREENS   = ['participantEntry','participantConsent','participantResume','participantTest','participantDone'];
+const PESERTA_SCREENS   = ['participantEntry','participantConsent','participantResume','participantTest','participantSending','participantDone'];
 
 /* ── Pratinjau admin: melihat tes dari sudut pandang peserta ── */
 function startPreview(code) {
@@ -384,11 +340,15 @@ function go(screen, extra) {
   state = Object.assign({ screen }, extra || {});
   render();
   window.scrollTo(0, 0);
-  if (LIST_SCREENS.includes(screen)) {
+  if (LIST_SCREENS.includes(screen) && currentUser?.role === 'admin') {
     const shown = state;
-    syncFromCloud().then(changed => { if (changed && state === shown) render(); });
+    refreshAdmin().then(changed => { if (changed && state === shown && !shown.touched) render(); },
+      e => { if (!sessionEnded(e)) toast(Cloud.message(e)); });
   }
 }
+
+/* Penyegaran di latar belakang tidak boleh menghapus isian yang sedang diketik. */
+root.addEventListener('input', () => { state.touched = true; });
 
 function render() {
   root.innerHTML = '';
@@ -400,7 +360,7 @@ function render() {
     screenAuth('login', 'peserta'); root.appendChild(buildFooter()); return;
   }
   SCREENS[state.screen]?.();
-  if (state.screen !== 'participantTest' && !root.querySelector('.foot')) root.appendChild(buildFooter());
+  if (!['participantTest', 'participantSending'].includes(state.screen) && !root.querySelector('.foot')) root.appendChild(buildFooter());
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -411,11 +371,6 @@ function buildTopbar(activeKey) {
   bar.className = 'topbar';
   const admin = currentUser?.role === 'admin';
   const dash = admin ? 'Dasbor' : 'Tes saya';
-  const ds = window.Drive?.state;
-  const drive = !admin || !ds?.configured ? ''
-    : ds.syncing ? '<button type="button" disabled>Menyinkronkan Google Drive…</button>'
-    : ds.connected ? '<button type="button" data-r="driveOut">Putuskan Google Drive</button>'
-    : '<button type="button" data-r="driveIn">Hubungkan Google Drive</button>';
   bar.innerHTML = `
     <div class="topbar__in">
       <button type="button" class="brand" data-r="home" aria-label="Ruang Tes, ke beranda">
@@ -430,7 +385,7 @@ function buildTopbar(activeKey) {
             </button>
             <div class="menu" id="acctMenu" hidden>
               <div class="menu__who"><b>${esc(currentUser.name)}</b><span>${admin ? 'Admin' : 'Peserta'} · ${esc(currentUser.email)}</span></div>
-              ${drive}
+              <button type="button" data-r="password">Ganti kata sandi</button>
               <button type="button" class="is-danger" data-r="logout">Keluar</button>
             </div>
           </div>` : activeKey === 'auth' ? '' : `
@@ -438,8 +393,9 @@ function buildTopbar(activeKey) {
       </nav>
     </div>`;
   const acct = bar.querySelector('#acctBtn'), menu = bar.querySelector('#acctMenu');
+  let toggleMenu = () => {};
   if (acct) {
-    const toggle = open => {
+    const toggle = toggleMenu = open => {
       menu.hidden = !open;
       acct.setAttribute('aria-expanded', open);
       document[open ? 'addEventListener' : 'removeEventListener']('click', outside);
@@ -456,11 +412,11 @@ function buildTopbar(activeKey) {
       else if (r === 'dash') go(currentUser.role === 'admin' ? 'adminDashboard' : 'participantEntry');
       else if (r === 'logout') {
         const wasAdmin = currentUser?.role === 'admin';
-        setUser(null);
+        currentUser = null; db = { tests: {}, users: {} };
+        Cloud.signOut();
         wasAdmin ? go('authView', { mode: 'login', roleHint: 'admin' }) : go('home');
       }
-      else if (r === 'driveIn' && window.Drive) Drive.signIn();
-      else if (r === 'driveOut' && window.Drive) Drive.signOut();
+      else if (r === 'password') { toggleMenu(false); askNewPassword(); }
     };
   });
   return bar;
@@ -500,6 +456,49 @@ function askConfirm({ title, body, ok, cancel, preferCancel }) {
     document.body.appendChild(d);
     d.showModal();
   });
+}
+/* Dialog pemberitahuan dengan teks yang bisa disalin, misalnya kata sandi baru. */
+function showSecret(title, body, secret) {
+  const d = document.createElement('dialog');
+  d.className = 'alert';
+  d.setAttribute('aria-label', title);
+  d.innerHTML = `<h2>${esc(title)}</h2><p>${esc(body)}</p>
+    <div class="secret">${esc(secret)}</div>
+    <div class="alert__row"><button type="button" class="btn btn-secondary" id="secCopy">Salin</button><button type="button" class="btn btn-primary" id="secOk">Selesai</button></div>`;
+  d.querySelector('#secCopy').onclick = async e => {
+    try { await navigator.clipboard.writeText(secret); e.target.textContent = 'Tersalin'; } catch (err) { e.target.textContent = 'Salin manual'; }
+  };
+  d.querySelector('#secOk').onclick = () => d.close();
+  d.addEventListener('close', () => d.remove());
+  document.body.appendChild(d);
+  d.showModal();
+}
+
+function askNewPassword() {
+  const d = document.createElement('dialog');
+  d.className = 'alert';
+  d.setAttribute('aria-labelledby', 'npT');
+  d.innerHTML = `<form novalidate><h2 id="npT">Ganti kata sandi</h2>
+    <label class="form-label" for="npIn">Kata sandi baru, minimal 8 karakter</label>
+    <input class="form-field" type="password" id="npIn" autocomplete="new-password">
+    <div class="form-error" role="alert" style="margin:var(--sp-2) 0 0;" hidden></div>
+    <div class="alert__row" style="margin-top:20px;">
+      <button type="button" class="btn btn-secondary" id="npNo">Batal</button>
+      <button type="submit" class="btn btn-primary" id="npYes">Simpan</button>
+    </div></form>`;
+  d.querySelector('#npNo').onclick = () => d.close();
+  d.querySelector('form').onsubmit = async e => {
+    e.preventDefault();
+    const pw = d.querySelector('#npIn').value, err = d.querySelector('.form-error'), btn = d.querySelector('#npYes');
+    const fail = m => { err.textContent = m; err.hidden = false; };
+    if (pw.length < 8) { fail('Pakai minimal 8 karakter.'); return; }
+    btn.disabled = true;
+    try { await Cloud.changePassword(pw); d.close(); toast('Kata sandi sudah diganti.'); }
+    catch (ex) { btn.disabled = false; fail(Cloud.message(ex)); }
+  };
+  d.addEventListener('close', () => d.remove());
+  document.body.appendChild(d);
+  d.showModal();
 }
 function closeDialogs() { document.querySelectorAll('dialog.alert').forEach(d => d.close('')); }
 
@@ -553,46 +552,31 @@ function screenAuth(forceMode, roleHint) {
             <p class="text-sm text-secondary" style="text-align:center;margin-top:var(--sp-4);">
               Belum punya akun? <button class="link-btn" id="toReg">Daftar</button>
             </p>`}
-            <hr class="divider">
-            <p class="text-xs text-tertiary" style="text-align:center;margin:0 0 var(--sp-2);">Hanya ingin mencoba?</p>
-            <div style="display:flex;gap:var(--sp-2);justify-content:center;">
-              ${isAdminPage
-                ? '<button class="btn btn-secondary btn-sm" id="seedAdmin">Akun admin contoh</button>'
-                : '<button class="btn btn-secondary btn-sm" id="seedPeserta">Akun peserta contoh</button>'}
-            </div>
           </div>
         </div>`;
       wirePw();
       wrap.querySelector('#toReg')?.addEventListener('click', () => { mode = 'register'; draw(); });
-      wrap.querySelector('#seedAdmin')?.addEventListener('click', () => {
-        ensureSeedUsers();
-        wrap.querySelector('#lEmail').value = 'admin@ruangtes.id';
-        wrap.querySelector('#lPw').value = 'admin123';
-      });
-      wrap.querySelector('#seedPeserta')?.addEventListener('click', () => {
-        ensureSeedUsers();
-        wrap.querySelector('#lEmail').value = 'peserta@ruangtes.id';
-        wrap.querySelector('#lPw').value = 'peserta123';
-      });
       wrap.querySelector('#authForm').onsubmit = async e => {
         e.preventDefault();
         const email = wrap.querySelector('#lEmail').value.trim().toLowerCase();
         const pw    = wrap.querySelector('#lPw').value;
         const errEl = wrap.querySelector('#err');
         const btn   = wrap.querySelector('#submit');
-        btn.disabled = true; btn.textContent = 'Memeriksa…';
-        await syncFromCloud();
-        btn.disabled = false; btn.textContent = 'Masuk';
-        const u = db.users[email];
-        /* Admin hanya bisa masuk lewat /admin; peserta hanya lewat halaman peserta */
-        if (!u || u.password !== pw || (u.role === 'admin') !== isAdminPage) {
-          errEl.textContent = 'Email atau kata sandi tidak cocok.';
-          errEl.style.display = 'block';
-          return;
-        }
-        errEl.style.display = 'none';
-        setUser(u);
-        go(u.role === 'admin' ? 'adminDashboard' : 'participantEntry');
+        const fail = msg => { btn.disabled = false; btn.textContent = 'Masuk'; errEl.textContent = msg; errEl.style.display = 'block'; };
+        if (!email || !pw) { fail('Isi email dan kata sandi.'); return; }
+        btn.disabled = true; btn.textContent = 'Memeriksa…'; errEl.style.display = 'none';
+        try {
+          const u = await Cloud.signIn(email, pw);
+          /* Admin masuk lewat /admin, peserta lewat halaman utama. Hak aksesnya sendiri dijaga di server. */
+          if ((u.role === 'admin') !== isAdminPage) {
+            Cloud.signOut();
+            fail(isAdminPage ? 'Halaman ini hanya untuk admin. Peserta masuk lewat halaman utama.' : 'Akun admin masuk lewat halaman /admin.');
+            return;
+          }
+          if (u.role === 'admin') { currentUser = u; await refreshAdmin(); }
+          currentUser = u;
+          go(u.role === 'admin' ? 'adminDashboard' : 'participantEntry');
+        } catch (ex) { fail(Cloud.message(ex)); }
       };
     } else {
       wrap.innerHTML = `
@@ -633,29 +617,24 @@ function screenAuth(forceMode, roleHint) {
         const pw    = wrap.querySelector('#rPw').value;
         const errEl = wrap.querySelector('#err');
         if (!name || !email || !pw) { errEl.textContent = 'Semua kolom wajib diisi.'; errEl.style.display = 'block'; return; }
+        if (pw.length < 8) { errEl.textContent = 'Pakai kata sandi minimal 8 karakter.'; errEl.style.display = 'block'; return; }
         const btn = wrap.querySelector('#submit');
         btn.disabled = true; btn.textContent = 'Membuat akun…';
-        await syncFromCloud();
-        btn.disabled = false; btn.textContent = 'Daftar';
-        if (db.users[email]) { errEl.textContent = 'Email ini sudah terdaftar. Silakan masuk.'; errEl.style.display = 'block'; return; }
-        clearTombstone('users', email);
-        db.users[email] = { email, name, password: pw, role: 'peserta', createdAt: Date.now() };
-        saveDB();
-        await Cloud?.flush(db);
-        setUser(db.users[email]);
-        go('participantEntry');
+        try {
+          currentUser = await Cloud.signUp(name, email, pw);
+          go('participantEntry');
+        } catch (ex) {
+          btn.disabled = false; btn.textContent = 'Daftar';
+          errEl.textContent = Cloud.message(ex); errEl.style.display = 'block';
+        }
       };
     }
   }
   draw();
-}
-
-function ensureSeedUsers() {
-  if (!db.users['admin@ruangtes.id'])
-    db.users['admin@ruangtes.id'] = { email: 'admin@ruangtes.id', name: 'Admin Contoh', password: 'admin123', role: 'admin', createdAt: Date.now() };
-  if (!db.users['peserta@ruangtes.id'])
-    db.users['peserta@ruangtes.id'] = { email: 'peserta@ruangtes.id', name: 'Peserta Contoh', password: 'peserta123', role: 'peserta', createdAt: Date.now() };
-  saveDB();
+  if (state.notice) {
+    const errEl = wrap.querySelector('#err');
+    errEl.textContent = state.notice; errEl.style.display = 'block';
+  }
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -756,20 +735,19 @@ function screenAdminDashboard() {
       </div>
     `;
     wrap.querySelector('#btnNew').onclick = () => go('adminCreateTest');
-    wrap.querySelector('#btnSeed').onclick = () => { seedExample(); redraw(); };
+    wrap.querySelector('#btnSeed').onclick = e => act(e.target, async () => { await seedExample(); redraw(); });
     wrap.querySelector('#btnParticipants').onclick = () => go('adminParticipants');
     wrap.querySelectorAll('[data-preview]').forEach(b => b.onclick = () => startPreview(b.dataset.preview));
     wrap.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => go('adminCreateTest', { editCode: b.dataset.edit }));
     wrap.querySelectorAll('[data-view]').forEach(b => b.onclick = () => go('adminResults', { code: b.dataset.view }));
     wrap.querySelectorAll('[data-ask-del]').forEach(b => b.onclick = () => { confirmCode = b.dataset.askDel; redraw(); });
     wrap.querySelectorAll('[data-cancel-del]').forEach(b => b.onclick = () => { confirmCode = null; redraw(); });
-    wrap.querySelectorAll('[data-conf-del]').forEach(b => b.onclick = () => {
+    wrap.querySelectorAll('[data-conf-del]').forEach(b => b.onclick = () => act(b, async () => {
+      await Cloud.deleteTest(db.tests[b.dataset.confDel]);
       delete db.tests[b.dataset.confDel];
-      markDeleted('tests', b.dataset.confDel);
-      saveDB();
       confirmCode = null;
       redraw();
-    });
+    }));
   }
   redraw();
 }
@@ -808,7 +786,8 @@ function screenAdminParticipants() {
         </div>
         <div class="form-group" style="margin-top:var(--sp-4);">
           <label class="form-label" for="pPw">Kata sandi awal</label>
-          <input class="form-field" type="text" id="pPw" placeholder="Kata sandi untuk peserta ini">
+          <input class="form-field" type="text" id="pPw" value="${randomPassword()}" autocomplete="off">
+          <p class="form-hint">Dibuat acak. Salin dan berikan ke peserta; kata sandi ini tidak bisa dilihat lagi setelah akun dibuat.</p>
         </div>
         <div id="createErr" class="form-error" style="display:none;"></div>
         <button class="btn btn-primary" id="createBtn">Buat akun</button>
@@ -858,25 +837,26 @@ function screenAdminParticipants() {
       const pw    = wrap.querySelector('#pPw').value;
       const errEl = wrap.querySelector('#createErr');
       if (!name || !email || !pw) { errEl.textContent = 'Semua kolom wajib diisi.'; errEl.style.display = 'block'; return; }
-      if (db.users[email]) { errEl.textContent = 'Email ini sudah terdaftar.'; errEl.style.display = 'block'; return; }
-      clearTombstone('users', email);
-      db.users[email] = { email, name, password: pw, role: 'peserta', createdAt: Date.now() };
-      saveDB();
-      redraw();
+      if (pw.length < 8) { errEl.textContent = 'Pakai kata sandi minimal 8 karakter.'; errEl.style.display = 'block'; return; }
+      act(wrap.querySelector('#createBtn'), async () => {
+        await Cloud.createUser(name, email, pw);
+        await refreshAdmin();
+        redraw();
+        showSecret('Akun dibuat', `Berikan kata sandi ini kepada ${name} (${email}).`, pw);
+      });
     };
     wrap.querySelectorAll('[data-profile]').forEach(b => b.onclick = () => go('adminParticipantProfile', { email: b.dataset.profile }));
     wrap.querySelectorAll('[data-invite]').forEach(b  => b.onclick = () => go('adminInvite', { email: b.dataset.invite }));
     wrap.querySelectorAll('[data-ask-del]').forEach(b => b.onclick = () => { confirmEmail = b.dataset.askDel; redraw(); });
     wrap.querySelectorAll('[data-cancel-del]').forEach(b => b.onclick = () => { confirmEmail = null; redraw(); });
-    wrap.querySelectorAll('[data-conf-del]').forEach(b => b.onclick = () => {
+    wrap.querySelectorAll('[data-conf-del]').forEach(b => b.onclick = () => act(b, async () => {
       const em = b.dataset.confDel;
+      await Cloud.deleteUser(db.users[em].id);
       delete db.users[em];
-      markDeleted('users', em);
-      Object.values(db.tests).forEach(t => { t.invited = (t.invited||[]).filter(i => i.email !== em); });
-      saveDB();
+      Object.values(db.tests).forEach(t => { t.invited = t.invited.filter(i => i.email !== em); });
       confirmEmail = null;
       redraw();
-    });
+    }));
   }
   redraw();
 }
@@ -908,7 +888,8 @@ function screenAdminParticipantProfile() {
     </div>
     <div class="card" style="margin-bottom:var(--sp-4);">
       <h2 style="margin:0 0 var(--sp-1);">${esc(user.name)}</h2>
-      <p class="text-secondary text-sm" style="margin:0;">${esc(user.email)}</p>
+      <p class="text-secondary text-sm" style="margin:0 0 var(--sp-4);">${esc(user.email)}</p>
+      <button class="btn btn-secondary btn-sm" id="resetPw">Buat kata sandi baru</button>
     </div>
     <div class="card-flush">
       <div class="card__header" style="padding:var(--sp-4) var(--sp-5);border-bottom:1px solid var(--border);">
@@ -932,7 +913,7 @@ function screenAdminParticipantProfile() {
                 <td class="text-sm text-secondary">${new Date(r.submittedAt).toLocaleString('id-ID')}</td>
                 <td class="font-mono">${r.score}/${r.maxScore}</td>
                 <td>${iq != null ? `<span class="font-bold">${iq}</span>` : '—'}</td>
-                <td>${r.violations}${r.autoClosed ? ' <span class="badge badge-red">ditutup otomatis</span>' : ''}</td>
+                <td>${r.violations}${r.autoClosed ? ' <span class="badge badge-red">ditutup otomatis</span>' : ''}${lateBadge(r)}</td>
                 <td style="text-align:right;white-space:nowrap;">
                   ${confirmRow === r ? `
                     <span class="text-danger text-xs">Hapus?</span>
@@ -952,6 +933,12 @@ function screenAdminParticipantProfile() {
     </div>
   `;
   wrap.querySelector('#back').onclick = () => go('adminParticipants');
+  wrap.querySelector('#resetPw').onclick = async e => {
+    const btn = e.target;
+    if (!await askConfirm({ title: 'Buat kata sandi baru?', body: `Kata sandi lama ${user.name} tidak berlaku lagi dan semua perangkatnya keluar dari akun.`, ok: 'Buat', cancel: 'Batal' })) return;
+    const pw = randomPassword();
+    act(btn, async () => { await Cloud.setPassword(user.id, pw); showSecret('Kata sandi baru', `Berikan kepada ${user.name}. Kata sandi ini tidak bisa dilihat lagi.`, pw); });
+  };
   wrap.querySelectorAll('[data-det]').forEach(b => {
     b.onclick = () => {
       const [code, riStr] = b.dataset.det.split('|');
@@ -961,14 +948,14 @@ function screenAdminParticipantProfile() {
   const rowOf = key => { const [code, riStr] = key.split('|'); return { t: db.tests[code], r: db.tests[code].results[+riStr] }; };
   wrap.querySelectorAll('[data-p-ask]').forEach(b => b.onclick = () => { confirmRow = rowOf(b.dataset.pAsk).r; redrawProfile(); });
   wrap.querySelectorAll('[data-p-no]').forEach(b => b.onclick = () => { confirmRow = null; redrawProfile(); });
-  wrap.querySelectorAll('[data-p-yes]').forEach(b => b.onclick = () => {
-    deleteResults([rowOf(b.dataset.pYes)]); confirmRow = null; rebuildRows(); redrawProfile();
-  });
+  wrap.querySelectorAll('[data-p-yes]').forEach(b => b.onclick = () => act(b, async () => {
+    await deleteResults([rowOf(b.dataset.pYes)]); confirmRow = null; rebuildRows(); redrawProfile();
+  }));
   wrap.querySelector('#pAllAsk')?.addEventListener('click', () => { confirmAll = true; redrawProfile(); });
   wrap.querySelector('#pAllNo')?.addEventListener('click', () => { confirmAll = false; redrawProfile(); });
-  wrap.querySelector('#pAllYes')?.addEventListener('click', () => {
-    deleteResults(rows.map(({ t, r }) => ({ t, r }))); confirmAll = false; rebuildRows(); redrawProfile();
-  });
+  wrap.querySelector('#pAllYes')?.addEventListener('click', e => act(e.target, async () => {
+    await deleteResults(rows.map(({ t, r }) => ({ t, r }))); confirmAll = false; rebuildRows(); redrawProfile();
+  }));
   }
   function rebuildRows() {
     rows.length = 0;
@@ -1034,18 +1021,18 @@ function screenAdminInvite() {
       </div>
     `;
     wrap.querySelector('#back').onclick = () => go('adminParticipants');
-    wrap.querySelectorAll('[data-inv]').forEach(b => b.onclick = () => {
+    wrap.querySelectorAll('[data-inv]').forEach(b => b.onclick = () => act(b, async () => {
       const t = db.tests[b.dataset.inv];
-      if (!Array.isArray(t.invited)) t.invited = [];
-      if (!t.invited.some(i => i.email === user.email))
-        t.invited.push({ email: user.email, name: user.name, invitedAt: Date.now() });
-      saveDB(); redraw();
-    });
-    wrap.querySelectorAll('[data-uninvite]').forEach(b => b.onclick = () => {
+      await Cloud.invite(t.code, user);
+      if (!t.invited.some(i => i.email === user.email)) t.invited.push({ email: user.email, name: user.name, invitedAt: Date.now() });
+      redraw();
+    }));
+    wrap.querySelectorAll('[data-uninvite]').forEach(b => b.onclick = () => act(b, async () => {
       const t = db.tests[b.dataset.uninvite];
-      t.invited = (t.invited||[]).filter(i => i.email !== user.email);
-      saveDB(); redraw();
-    });
+      await Cloud.uninvite(t.code, user.email);
+      t.invited = t.invited.filter(i => i.email !== user.email);
+      redraw();
+    }));
   }
   redraw();
 }
@@ -1053,9 +1040,9 @@ function screenAdminInvite() {
 /* ────────────────────────────────────────────────────────────
    SEED DATA
    ──────────────────────────────────────────────────────────── */
-function seedExample() {
+async function seedExample() {
   const code = genCode();
-  db.tests[code] = {
+  const t = {
     code, title: 'Tes Potensi Dasar — Batch September',
     date: todayStr(), startAt: new Date(todayStr() + 'T00:00:00').getTime(), endAt: new Date(todayStr() + 'T23:59:59').getTime(),
     snapshotSec: 120, showScore: true,
@@ -1075,9 +1062,10 @@ function seedExample() {
         { type: 'essay', q: 'Ceritakan singkat pengalaman Anda menyelesaikan tugas dengan tenggat waktu ketat.' },
       ]},
     ],
-    results: [], invited: [],
+    results: [], invited: [], entries: [],
   };
-  saveDB();
+  await Cloud.saveTest(code, t, true);
+  db.tests[code] = t;
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -1866,10 +1854,13 @@ function screenAdminCreateTest() {
       const cleanIq = useIqNorm
         ? iqTable.filter(r => r.raw !== '' && r.iq !== '' && !isNaN(+r.raw) && !isNaN(+r.iq)).map(r => ({ raw: +r.raw, iq: +r.iq }))
         : [];
-      const base = existing || { results: [], invited: [] };
-      db.tests[code] = { ...base, code, title, date, startAt, endAt, snapshotSec: snap, maxViolations, showScore, showTimer, useIqNorm, iqNormTable: cleanIq, sections: cleanSections };
-      saveDB();
-      go(editCode ? 'adminResults' : 'adminTestCreated', { code });
+      const base = existing || { results: [], invited: [], entries: [] };
+      const saved = { ...base, code, title, date, startAt, endAt, snapshotSec: snap, maxViolations, showScore, showTimer, useIqNorm, iqNormTable: cleanIq, sections: cleanSections };
+      act(wrap.querySelector('#saveBtn'), async () => {
+        await Cloud.saveTest(code, saved, !editCode);
+        db.tests[code] = saved;
+        go(editCode ? 'adminResults' : 'adminTestCreated', { code });
+      });
     };
   }
 
@@ -1931,8 +1922,7 @@ function screenAdminResults() {
             Kode voucher <span class="code-tag">${t.code}</span> ·
             ${fmtWindow(t)} ·
             Skor ${t.showScore ? 'ditampilkan' : 'disembunyikan'} ke peserta ·
-            Waktu ${t.showTimer === false ? 'disembunyikan' : 'ditampilkan'} ke peserta ·
-            Disimpan di <code>${esc(drivePath(t.code, t.date))}</code>
+            Waktu ${t.showTimer === false ? 'disembunyikan' : 'ditampilkan'} ke peserta
           </p>
         </div>
         <div class="page-actions">
@@ -1990,7 +1980,7 @@ function screenAdminResults() {
                   <td class="text-sm text-secondary">${new Date(r.submittedAt).toLocaleString('id-ID')}</td>
                   <td class="font-mono font-bold">${r.score}/${r.maxScore}</td>
                   ${t.useIqNorm ? `<td>${iq != null ? `<span class="font-bold">${iq}</span>` : '—'}</td>` : ''}
-                  <td>${r.violations}${r.autoClosed ? ' <span class="badge badge-red">otomatis</span>' : ''}</td>
+                  <td>${r.violations}${r.autoClosed ? ' <span class="badge badge-red">otomatis</span>' : ''}${lateBadge(r)}</td>
                   <td class="text-sm">${r.snapshots.length} foto</td>
                   <td style="text-align:right;white-space:nowrap;">
                     ${confirmRow === r ? `
@@ -2015,7 +2005,7 @@ function screenAdminResults() {
     `;
     wrap.querySelector('#back').onclick = () => go('adminDashboard');
     if (confirmDel) {
-      wrap.querySelector('#confDel').onclick = () => { delete db.tests[t.code]; markDeleted('tests', t.code); saveDB(); go('adminDashboard'); };
+      wrap.querySelector('#confDel').onclick = e => act(e.target, async () => { await Cloud.deleteTest(t); delete db.tests[t.code]; go('adminDashboard'); });
       wrap.querySelector('#canDel').onclick  = () => { confirmDel = false; redraw(); };
     } else {
       wrap.querySelector('#previewBtn').onclick = () => startPreview(t.code);
@@ -2026,14 +2016,14 @@ function screenAdminResults() {
     wrap.querySelectorAll('[data-det]').forEach(b => b.onclick = () => go('adminResultDetail', { code: t.code, ri: +b.dataset.det }));
     wrap.querySelectorAll('[data-res-ask]').forEach(b => b.onclick = () => { confirmRow = t.results[+b.dataset.resAsk]; redraw(); });
     wrap.querySelectorAll('[data-res-no]').forEach(b => b.onclick = () => { confirmRow = null; redraw(); });
-    wrap.querySelectorAll('[data-res-yes]').forEach(b => b.onclick = () => {
-      deleteResults([{ t, r: t.results[+b.dataset.resYes] }]); confirmRow = null; redraw();
-    });
+    wrap.querySelectorAll('[data-res-yes]').forEach(b => b.onclick = () => act(b, async () => {
+      await deleteResults([{ t, r: t.results[+b.dataset.resYes] }]); confirmRow = null; redraw();
+    }));
     wrap.querySelector('#allResAsk')?.addEventListener('click', () => { confirmAllRes = true; redraw(); });
     wrap.querySelector('#allResNo')?.addEventListener('click', () => { confirmAllRes = false; redraw(); });
-    wrap.querySelector('#allResYes')?.addEventListener('click', () => {
-      deleteResults(t.results.map(r => ({ t, r }))); confirmAllRes = false; redraw();
-    });
+    wrap.querySelector('#allResYes')?.addEventListener('click', e => act(e.target, async () => {
+      await deleteResults(t.results.map(r => ({ t, r }))); confirmAllRes = false; redraw();
+    }));
   }
   redraw();
 }
@@ -2059,7 +2049,7 @@ function screenAdminResultDetail() {
         <div>
           <h2 style="margin:0 0 var(--sp-1);">${esc(r.name)}</h2>
           <p class="text-sm text-secondary" style="margin:0;">
-            ${esc(r.email||'')} · Tanggal tes: ${fmtDate(t.date)} · Selesai: ${new Date(r.submittedAt).toLocaleString('id-ID')}
+            ${esc(r.email||'')} · Tanggal tes: ${fmtDate(t.date)} · Selesai: ${new Date(r.submittedAt).toLocaleString('id-ID')}${lateBadge(r)}
           </p>
         </div>
         <div style="text-align:right;">
@@ -2080,10 +2070,7 @@ function screenAdminResultDetail() {
     <div class="card" style="margin-bottom:var(--sp-4);">
       <h3 style="font-size:var(--text-base);font-weight:var(--w-bold);margin:0 0 var(--sp-3);">Foto kamera (${r.snapshots.length})</h3>
       ${r.snapshots.length
-        ? `<div class="thumb-strip">${r.snapshots.map(s => {
-            const src = s.url ? s.url : s.driveId ? Drive.thumbUrl(s.driveId) : s.data;
-            return `<img src="${src}" title="${new Date(s.t).toLocaleTimeString('id-ID')}" alt="Foto kamera peserta">`;
-          }).join('')}</div>`
+        ? `<div class="thumb-strip" id="photos"><p class="text-sm text-secondary" style="margin:0;">Memuat foto…</p></div>`
         : `<p class="text-sm text-tertiary" style="margin:0;">Tidak ada foto kamera.</p>`}
     </div>
 
@@ -2098,12 +2085,17 @@ function screenAdminResultDetail() {
   `;
   root.appendChild(wrap);
   wrap.querySelector('#back').onclick = () => go('adminResults', { code: t.code });
+  if (r.snapshots.length) Cloud.photoUrls(r.snapshots).then(urls => {
+    wrap.querySelector('#photos').innerHTML = r.snapshots.map(s => urls[s.path]
+      ? `<a href="${esc(urls[s.path])}" target="_blank" rel="noopener"><img src="${esc(urls[s.path])}" title="${new Date(s.t).toLocaleTimeString('id-ID')}" alt="Foto kamera pukul ${new Date(s.t).toLocaleTimeString('id-ID')}"></a>` : '').join('')
+      || '<p class="text-sm text-secondary" style="margin:0;">Berkas foto tidak ditemukan.</p>';
+  }, e => { wrap.querySelector('#photos').textContent = Cloud.message(e); });
   wrap.querySelector('#delAsk').onclick = () => {
     wrap.querySelector('#delBox').innerHTML = `
       <span class="text-danger text-sm">Hapus riwayat ini?</span>
       <button class="btn btn-danger btn-sm" id="delYes">Ya, hapus</button>
       <button class="btn btn-secondary btn-sm" id="delNo">Batal</button>`;
-    wrap.querySelector('#delYes').onclick = () => { deleteResults([{ t, r }]); go('adminResults', { code: t.code }); };
+    wrap.querySelector('#delYes').onclick = e => act(e.target, async () => { await deleteResults([{ t, r }]); go('adminResults', { code: t.code }); });
     wrap.querySelector('#delNo').onclick = () => go('adminResultDetail', { code: t.code, ri: state.ri });
   };
 }
@@ -2151,76 +2143,93 @@ function renderAnswerReview(q, qi, given) {
 /* ────────────────────────────────────────────────────────────
    PARTICIPANT — ENTRY
    ──────────────────────────────────────────────────────────── */
-function screenParticipantEntry() {
+async function screenParticipantEntry() {
   root.appendChild(buildTopbar('peserta'));
   const wrap = document.createElement('main');
   wrap.className = 'screen shell';
-  const running = findProgress(currentUser.email);
-  const invited = Object.values(db.tests).filter(t => (t.invited||[]).some(i => i.email === currentUser.email) && !running.some(p => p.code === t.code));
   wrap.innerHTML = `
     <div class="narrow"><h1 class="page-title" style="margin-bottom:var(--sp-5);">Tes saya</h1></div>
-    ${running.map(p => `
-    <div class="card card-accent narrow" style="margin-bottom:var(--sp-4);">
-      <div class="test-row" style="padding:0;">
-        <div>
-          <div class="font-bold">${esc(db.tests[p.code].title)}</div>
-          <div class="text-sm text-secondary">Belum selesai. Waktu tetap berjalan.</div>
-        </div>
-        <button class="btn btn-primary" data-resume="${p.code}">Lanjutkan</button>
-      </div>
-    </div>`).join('')}
-    ${invited.length ? `
-    <div class="card narrow" style="margin-bottom:var(--sp-4);">
-      <h2 style="font-size:var(--text-xl);margin:0 0 var(--sp-2);">Undangan untuk Anda</h2>
-      ${invited.map(t => {
-        const done = t.results.some(r => r.email === currentUser.email);
-        return `<div class="test-row">
-          <div>
-            <div class="font-bold">${esc(t.title)}</div>
-            <div class="text-sm text-secondary">${fmtWindow(t)}</div>
-          </div>
-          ${done
-            ? '<span class="badge badge-teal">Sudah dikerjakan</span>'
-            : (() => { const w = windowStatus(t);
-                return w.open
-                  ? `<button class="btn btn-primary" data-start="${t.code}">Mulai</button>`
-                  : `<span class="badge badge-amber">${w.state === 'before' ? 'Belum dibuka' : 'Sudah ditutup'}</span>`; })()}
-        </div>`;
-      }).join('')}
-    </div>` : ''}
-
+    <div id="mine" class="narrow" aria-live="polite"><p class="text-secondary" style="margin:0 0 var(--sp-5);">Memuat tes Anda…</p></div>
     <form class="card narrow" id="codeForm" style="margin-top:0;" novalidate>
       <h2 style="font-size:var(--text-xl);margin:0 0 var(--sp-1);">Masukkan kode voucher</h2>
       <p class="text-sm text-secondary" style="margin:0 0 var(--sp-4);">Kode 6 karakter ini diberikan oleh penyelenggara tes.</p>
       <div class="form-group" style="margin-bottom:var(--sp-4);">
         <label class="form-label" for="pcode">Kode voucher</label>
-        <input class="form-field code-input" type="text" id="pcode" value="${state.prefillCode||''}" placeholder="7XQK2M" autocomplete="off" autocapitalize="characters" spellcheck="false">
+        <input class="form-field code-input" type="text" id="pcode" placeholder="7XQK2M" autocomplete="off" autocapitalize="characters" spellcheck="false">
       </div>
       <div id="err" class="form-error" role="alert" style="display:none;"></div>
       <button type="submit" class="btn btn-primary btn-block" id="goBtn">Lanjutkan</button>
-    </form>
-  `;
+    </form>`;
   root.appendChild(wrap);
-  wrap.querySelectorAll('[data-start]').forEach(b => b.onclick = () => {
-    const t = db.tests[b.dataset.start];
-    if (!windowStatus(t).open) { render(); return; }
-    go('participantConsent', { code: t.code, date: localDateStr(Date.now()) });
-  });
-  wrap.querySelectorAll('[data-resume]').forEach(b => b.onclick = () => go('participantResume', { code: b.dataset.resume }));
-  wrap.querySelector('#codeForm').onsubmit = e => {
+
+  let running = [];
+  const open = code => {
+    const run = running.find(x => x.code === code);
+    if (run) { go('participantResume', { run }); return Promise.resolve(); }
+    return Cloud.rpc('open_test', { p_code: code }).then(test => {
+      const w = windowStatus(test);
+      if (!w.open) throw Object.assign(new Error(), { text: w.msg });
+      go('participantConsent', { test });
+    });
+  };
+  wrap.querySelector('#codeForm').onsubmit = async e => {
     e.preventDefault();
     const code = wrap.querySelector('#pcode').value.trim().toUpperCase();
-    const errEl = wrap.querySelector('#err');
+    const errEl = wrap.querySelector('#err'), btn = wrap.querySelector('#goBtn');
     const fail = msg => { errEl.textContent = msg; errEl.style.display = 'block'; };
     if (!code) { fail('Kode voucher wajib diisi.'); return; }
-    const t = db.tests[code];
-    if (!t) { fail('Kode voucher tidak ditemukan. Periksa kembali kode yang diberikan.'); return; }
-    if (loadProgress(currentUser.email, code)) { go('participantResume', { code }); return; }
-    const w = windowStatus(t);
-    if (!w.open) { fail(w.msg); return; }
-    errEl.style.display = 'none';
-    go('participantConsent', { code, date: localDateStr(Date.now()) });
+    errEl.style.display = 'none'; btn.disabled = true;
+    try { await open(code); }
+    catch (ex) { if (!sessionEnded(ex)) fail(ex.text || Cloud.message(ex)); }
+    finally { btn.disabled = false; }
   };
+
+  const mine = wrap.querySelector('#mine');
+  const load = async () => {
+    let data;
+    try { data = await Cloud.rpc('my_tests'); }
+    catch (e) {
+      if (!wrap.isConnected || sessionEnded(e)) return;
+      mine.innerHTML = `<div class="note note-danger" style="margin-bottom:var(--sp-4);">${esc(Cloud.message(e))}
+        <button type="button" class="link-btn" id="again">Coba lagi</button></div>`;
+      mine.querySelector('#again').onclick = load;
+      return;
+    }
+    if (!wrap.isConnected) return;
+    running = data.running;
+    const unsent = running.find(x => loadLocal(x.id)?.finished);
+    if (unsent) { resumeSending(unsent); return; }
+    const invited = data.invited.filter(t => !running.some(x => x.code === t.code));
+    mine.innerHTML = running.map(x => `
+      <div class="card card-accent" style="margin-bottom:var(--sp-4);">
+        <div class="test-row" style="padding:0;">
+          <div>
+            <div class="font-bold">${esc(x.title)}</div>
+            <div class="text-sm text-secondary">Belum selesai. Waktu tetap berjalan.</div>
+          </div>
+          <button class="btn btn-primary" data-open="${esc(x.code)}">Lanjutkan</button>
+        </div>
+      </div>`).join('') + (invited.length ? `
+      <div class="card" style="margin-bottom:var(--sp-4);">
+        <h2 style="font-size:var(--text-xl);margin:0 0 var(--sp-2);">Undangan untuk Anda</h2>
+        ${invited.map(t => {
+          const w = windowStatus(t);
+          return `<div class="test-row">
+            <div>
+              <div class="font-bold">${esc(t.title)}</div>
+              <div class="text-sm text-secondary">${fmtWindow(t)}</div>
+            </div>
+            ${t.done ? '<span class="badge badge-teal">Sudah dikerjakan</span>'
+              : w.open ? `<button class="btn btn-primary" data-open="${esc(t.code)}">Mulai</button>`
+              : `<span class="badge badge-amber">${w.state === 'before' ? 'Belum dibuka' : 'Sudah ditutup'}</span>`}
+          </div>`;
+        }).join('')}
+      </div>` : '');
+    mine.querySelectorAll('[data-open]').forEach(b => b.onclick = () => act(b, () => open(b.dataset.open).catch(e => {
+      if (e.text) toast(e.text); else throw e;
+    })));
+  };
+  load();
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -2230,8 +2239,8 @@ function screenParticipantConsent() {
   root.appendChild(buildTopbar('peserta'));
   const wrap = document.createElement('main');
   wrap.className = 'screen shell';
-  const t = db.tests[state.code];
   const preview = !!state.preview;
+  const t = preview ? db.tests[state.code] : state.test;
   wrap.innerHTML = `
     ${preview ? previewBar(t) : ''}
     <div class="card narrow" style="margin:var(--sp-5) auto 0;">
@@ -2255,127 +2264,241 @@ function screenParticipantConsent() {
     wrap.querySelector('#pvExit').onclick = () => exitPreview(t.code);
     wrap.querySelector('#camStatus').textContent = 'Pratinjau tidak memakai kamera.';
     wrap.querySelector('#startBtn').textContent = 'Mulai pratinjau';
-    wrap.querySelector('#startBtn').onclick = () => go('participantTest', { code: state.code, date: state.date, preview: true, __stream: null });
+    wrap.querySelector('#startBtn').onclick = () => go('participantTest', { code: state.code, test: t, preview: true, __stream: null });
     return;
   }
   wrap.querySelector('#startBtn').onclick = async () => {
     const statusEl = wrap.querySelector('#camStatus');
     const w = windowStatus(t);
     if (!w.open) { statusEl.textContent = w.msg; statusEl.className = 'note note-danger'; return; }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-      go('participantTest', { code: state.code, date: state.date, __stream: stream });
-    } catch (e) {
+    const btn = wrap.querySelector('#startBtn');
+    btn.disabled = true;
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ video: true }); }
+    catch (e) {
       statusEl.textContent = 'Akses kamera ditolak atau tidak tersedia. Tes tetap bisa dimulai tanpa foto kamera, dan hal ini tercatat pada hasil.';
       statusEl.className = 'note note-danger';
-      wrap.querySelector('#startBtn').textContent = 'Mulai tanpa kamera';
-      wrap.querySelector('#startBtn').onclick = () => go('participantTest', { code: state.code, date: state.date, __stream: null });
+      btn.disabled = false; btn.textContent = 'Mulai tanpa kamera';
+      btn.onclick = () => begin(null);
+      return;
+    }
+    begin(stream);
+    async function begin(st) {
+      btn.disabled = true;
+      try { await beginAttempt(t.code, st); }
+      catch (e) {
+        st?.getTracks().forEach(tr => tr.stop());
+        if (sessionEnded(e)) return;
+        btn.disabled = false;
+        statusEl.textContent = Cloud.message(e); statusEl.className = 'note note-danger';
+      }
     }
   };
 }
 
 /* ────────────────────────────────────────────────────────────
-   PARTICIPANT — PROGRES TERSIMPAN
-   Jawaban disimpan di perangkat ini supaya tes bisa dilanjutkan setelah
-   halaman dimuat ulang atau tertutup. Waktu tetap berjalan selama itu.
+   PARTICIPANT — PENYIMPANAN JAWABAN
+   Jawaban ditulis ke perangkat seketika, lalu dikirim ke server di
+   belakang. Bila koneksi putus, peserta tetap bisa mengerjakan dan
+   semuanya terkirim begitu tersambung lagi.
    ──────────────────────────────────────────────────────────── */
-const PROG_KEY = 'ruangtes_progress|', PROG_SNAP_KEY = 'ruangtes_progsnap|';
-const PROG_MAX_AGE = 24 * 3600 * 1000;
+const LOCAL_KEY = 'ruangtes_attempt|';
+const LOCAL_MAX_AGE = 7 * 24 * 3600 * 1000;
 const RELOAD_GRACE_SEC = 10;   /* pergi lebih lama dari ini dicatat sebagai pelanggaran */
 
-function saveProgress() {
-  const c = examCtx;
-  if (!c || c.preview) return;
-  const { code, email, name, date, secIndex, qIndex, answers, remaining, intro, violations } = c;
+function saveLocal(c, extra) {
+  const { attemptId, secIndex, qIndex, answers, remaining, intro, violations } = c;
   try {
-    localStorage.setItem(`${PROG_KEY}${email}|${code}`, JSON.stringify({
-      code, email, name, date, secIndex, qIndex, answers, remaining, intro, violations,
-      hiddenCounted: document.hidden, savedAt: Date.now(),
+    localStorage.setItem(LOCAL_KEY + attemptId, JSON.stringify({
+      attemptId, secIndex, qIndex, answers, remaining, intro, violations,
+      hiddenCounted: document.hidden, savedAt: Date.now(), ...extra,
     }));
-  } catch (e) { console.error('Gagal menyimpan progres:', e); }
+  } catch (e) { console.error('Gagal menyimpan di perangkat:', e); }
 }
-function saveProgressSnaps() {
-  const c = examCtx;
-  if (!c || c.preview) return;
-  try { localStorage.setItem(`${PROG_SNAP_KEY}${c.email}|${c.code}`, JSON.stringify(c.snapshots)); }
-  catch (e) { /* penyimpanan penuh: foto tetap ada di memori */ }
+function loadLocal(id) {
+  try { return JSON.parse(localStorage.getItem(LOCAL_KEY + id)); } catch (e) { return null; }
 }
-function clearProgress(email, code) {
+function clearLocal(id) { try { localStorage.removeItem(LOCAL_KEY + id); } catch (e) { /* */ } }
+
+/* Buang data versi lama (dulu seluruh database disimpan di browser) dan sisa pengerjaan yang sudah usang. */
+function cleanStorage() {
   try {
-    localStorage.removeItem(`${PROG_KEY}${email}|${code}`);
-    localStorage.removeItem(`${PROG_SNAP_KEY}${email}|${code}`);
+    Object.keys(localStorage).forEach(k => {
+      if (/^ruangtes_(db_|progress\||progsnap\|)/.test(k)) localStorage.removeItem(k);
+      else if (k.startsWith(LOCAL_KEY) && !(Date.now() - (loadLocal(k.slice(LOCAL_KEY.length))?.savedAt || 0) < LOCAL_MAX_AGE)) localStorage.removeItem(k);
+    });
+    sessionStorage.removeItem('ruangtes_session');
   } catch (e) { /* */ }
 }
-function loadProgress(email, code) {
-  try {
-    const p = JSON.parse(localStorage.getItem(`${PROG_KEY}${email}|${code}`));
-    if (!p) return null;
-    const t = db.tests[code];
-    /* Susunan soal yang berubah membuat jawaban lama tidak cocok lagi. */
-    const fits = t && p.answers.length === t.sections.length
-      && t.sections.every((sec, i) => sec.questions.length === p.answers[i].length);
-    if (!fits || Date.now() - p.savedAt > PROG_MAX_AGE) { if (t) clearProgress(email, code); return null; }
-    return p;
-  } catch (e) { return null; }
+
+/* Pengirim jawaban untuk satu pengerjaan: satu permintaan dalam satu waktu, dicoba lagi bila gagal. */
+function makeSync(ctx, { onServerTime, onOnline, onGone }) {
+  let timer = null, busy = false, dirty = false;
+  const args = () => ({ p_id: ctx.attemptId, p_section: ctx.secIndex, p_intro: ctx.intro, p_answers: ctx.answers, p_violations: ctx.violations });
+  const schedule = ms => { clearTimeout(timer); timer = setTimeout(run, ms); };
+  async function run() {
+    if (busy || ctx.closed) return;
+    busy = true; dirty = false;
+    const sent = args();
+    try {
+      const res = await Cloud.rpc('save_attempt', sent);
+      if (ctx.closed) return;
+      onOnline(true);
+      if (res.submitted) { onGone(); return; }
+      if (res.sectionIndex === ctx.secIndex && sent.p_section === ctx.secIndex && sent.p_intro === ctx.intro) onServerTime(res.remaining);
+    } catch (e) {
+      if (ctx.closed) return;
+      if (e.code === 'attempt_not_found') { onGone(e); return; }
+      dirty = true;
+      onOnline(false, e);
+    } finally {
+      busy = false;
+      if (dirty && !ctx.closed) schedule(onOnline.failed ? 4000 : 1000);
+    }
+  }
+  return {
+    push(delay = 1000) { dirty = true; if (!busy) schedule(delay); },
+    /* Saat halaman ditutup: kirim sekali tanpa menunggu balasan */
+    last() { if (!ctx.closed) Cloud.rpc('save_attempt', args(), { keepalive: true }).catch(() => {}); },
+  };
 }
-function findProgress(email) {
-  const head = `${PROG_KEY}${email}|`;
-  try {
-    return Object.keys(localStorage).filter(k => k.startsWith(head))
-      .map(k => loadProgress(email, k.slice(head.length))).filter(Boolean);
-  } catch (e) { return []; }
+
+/* Foto diunggah satu per satu begitu diambil; yang gagal diantre dan dicoba lagi. */
+const photoQueue = [];
+let photoBusy = false;
+async function sendPhotos() {
+  if (photoBusy) return;
+  photoBusy = true;
+  while (photoQueue.length) {
+    const p = photoQueue[0];
+    try { await Cloud.uploadPhoto(p.id, p.blob, p.t); photoQueue.shift(); }
+    catch (e) {
+      if (e.code === 'offline' || e.status >= 500 || e.status === 429) { setTimeout(sendPhotos, 8000); break; }
+      console.error('Foto ditolak server:', e); photoQueue.shift();
+    }
+  }
+  photoBusy = false;
 }
 
 /* Saat halaman dimuat ulang, browser juga mengirim visibilitychange; itu bukan pindah tab. */
 let pageLeaving = false;
-window.addEventListener('pagehide', () => { pageLeaving = true; saveProgress(); });
+window.addEventListener('pagehide', () => {
+  pageLeaving = true;
+  if (examCtx && !examCtx.preview) { saveLocal(examCtx); examCtx.sync?.last(); }
+});
 window.addEventListener('pageshow', () => { pageLeaving = false; });
 
-/* Tinggalkan layar tes tanpa menyelesaikannya (tombol Back browser). Progres tetap tersimpan. */
+/* Tinggalkan layar tes tanpa menyelesaikannya (tombol Back browser). */
 function leaveExam() {
-  saveProgress();
+  if (!examCtx.preview) { saveLocal(examCtx); examCtx.sync?.last(); }
   clearInterval(examTimer); clearInterval(snapTimer);
   document.removeEventListener('visibilitychange', window.__ruangtesVis || (() => {}));
-  examCtx?.stream?.getTracks().forEach(tr => tr.stop());
+  examCtx.stream?.getTracks().forEach(tr => tr.stop());
+  examCtx.closed = true;
   closeDialogs();
   examCtx = null;
 }
 
+/* Mulai atau lanjutkan. Server memegang waktu; catatan di perangkat dipakai bila lebih baru (pernah terputus). */
+async function beginAttempt(code, stream, extraViolation = 0) {
+  const { test, attempt: a, resumed } = await Cloud.rpc('start_attempt', { p_code: code });
+  const l = loadLocal(a.id);
+  if (l?.finished) { stream?.getTracks().forEach(tr => tr.stop()); resumeSending({ id: a.id, title: test.title }); return; }
+  const c = { secIndex: a.sectionIndex, qIndex: 0, answers: a.answers, intro: a.intro, remaining: a.remaining, violations: a.violations + extraViolation };
+  if (l && l.secIndex >= a.sectionIndex && l.answers?.length === test.sections.length) {
+    c.answers = l.answers;
+    c.qIndex = Math.min(l.qIndex, test.sections[l.secIndex].questions.length - 1);
+    c.violations = Math.max(a.violations, l.violations) + extraViolation;
+    if (l.secIndex > a.sectionIndex || (a.intro && !l.intro)) {
+      c.secIndex = l.secIndex; c.intro = l.intro;
+      c.remaining = l.remaining == null ? null : l.remaining - Math.ceil((Date.now() - l.savedAt) / 1000);
+    }
+  }
+  const sec = test.sections[c.secIndex];
+  if (sec.untimed) c.remaining = null;
+  else c.remaining = c.intro ? sec.durationSec : Math.max(0, c.remaining ?? sec.durationSec);
+  go('participantTest', { code, test, attemptId: a.id, resume: resumed ? c : null, start: c, __stream: stream });
+}
+
 function screenParticipantResume() {
-  const t = db.tests[state.code];
-  const p = loadProgress(currentUser.email, state.code);
-  if (!p) { go('participantEntry'); return; }
-  const awaySec = (Date.now() - p.savedAt) / 1000;
+  const run = state.run;
+  const l = loadLocal(run.id);
+  const awaySec = l ? (Date.now() - l.savedAt) / 1000 : run.savedAgoSec;
+  const extra = awaySec > RELOAD_GRACE_SEC && !l?.hiddenCounted ? 1 : 0;
   root.appendChild(buildTopbar('peserta'));
   const wrap = document.createElement('main');
   wrap.className = 'screen shell';
+  const sec = Math.max(run.sectionIndex, l?.secIndex ?? 0);
   wrap.innerHTML = `
     <div class="card narrow" style="text-align:center;">
       <h1 style="font-size:var(--text-2xl);margin:var(--sp-3) 0 var(--sp-2);">Lanjutkan tes Anda</h1>
-      <p class="text-secondary" style="margin:0 0 var(--sp-5);">${esc(t.title)}, bagian ${p.secIndex + 1} dari ${t.sections.length}. Jawaban Anda tersimpan${p.remaining == null || p.intro || t.showTimer === false ? '.' : ', tetapi waktu tetap berjalan.'}</p>
+      <p class="text-secondary" style="margin:0 0 var(--sp-5);">${esc(run.title)}, bagian ${sec + 1} dari ${run.sections}. Jawaban Anda tersimpan${run.remaining == null || run.showTimer === false ? '.' : ', tetapi waktu tetap berjalan.'}</p>
       <div id="camStatus" class="note note-danger" role="alert" style="margin-bottom:var(--sp-4);" hidden></div>
       <button class="btn btn-primary btn-block" id="resumeBtn">Lanjutkan tes</button>
     </div>`;
   root.appendChild(wrap);
-  const btn = wrap.querySelector('#resumeBtn');
-  const start = stream => {
-    const cur = loadProgress(currentUser.email, state.code) || p;
-    if (cur.remaining != null && !cur.intro) cur.remaining = Math.max(0, cur.remaining - Math.ceil((Date.now() - cur.savedAt) / 1000));
-    if (awaySec > RELOAD_GRACE_SEC && !cur.hiddenCounted) cur.violations++;
-    try { cur.snapshots = JSON.parse(localStorage.getItem(`${PROG_SNAP_KEY}${cur.email}|${cur.code}`)) || []; } catch (e) { cur.snapshots = []; }
-    go('participantTest', { code: cur.code, date: cur.date, resume: cur, __stream: stream });
+  const btn = wrap.querySelector('#resumeBtn'), st = wrap.querySelector('#camStatus');
+  const start = async stream => {
+    btn.disabled = true;
+    try { await beginAttempt(run.code, stream, extra); }
+    catch (e) {
+      stream?.getTracks().forEach(tr => tr.stop());
+      if (sessionEnded(e)) return;
+      st.textContent = Cloud.message(e); st.hidden = false; btn.disabled = false;
+    }
   };
   btn.onclick = async () => {
     btn.disabled = true;
-    try { start(await navigator.mediaDevices.getUserMedia({ video: true })); }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ video: true }); }
     catch (e) {
-      const st = wrap.querySelector('#camStatus');
       st.textContent = 'Kamera ditolak atau tidak tersedia. Tes bisa dilanjutkan tanpa foto kamera, dan hal ini tercatat pada hasil.';
       st.hidden = false;
       btn.disabled = false; btn.textContent = 'Lanjutkan tanpa kamera';
       btn.onclick = () => start(null);
+      return;
     }
+    start(stream);
   };
+}
+
+/* ── Mengirim jawaban akhir. Jawaban tetap di perangkat sampai server memastikan sudah menerimanya. ── */
+function resumeSending(run) { go('participantSending', { attemptId: run.id, title: run.title }); }
+
+function screenParticipantSending() {
+  const { attemptId, title } = state;
+  const l = loadLocal(attemptId);
+  if (!l) { go('participantEntry'); return; }
+  const shown = state;
+  const wrap = document.createElement('main');
+  wrap.className = 'screen shell';
+  wrap.innerHTML = `
+    <div class="card narrow" style="margin-top:var(--sp-7);text-align:center;">
+      <h1 style="font-size:var(--text-2xl);margin:var(--sp-3) 0 var(--sp-2);">Mengirim jawaban…</h1>
+      <p class="text-secondary" id="sendMsg" role="status" style="margin:0 0 var(--sp-4);">Jangan tutup halaman ini dulu.</p>
+      <button class="btn btn-primary" id="sendAgain" hidden>Kirim sekarang</button>
+    </div>`;
+  root.appendChild(wrap);
+  const msg = wrap.querySelector('#sendMsg'), again = wrap.querySelector('#sendAgain');
+  let timer = null;
+  async function send() {
+    clearTimeout(timer);
+    again.disabled = true;
+    try {
+      const result = await Cloud.rpc('finish_attempt', { p_id: attemptId, p_section: l.secIndex, p_answers: l.answers, p_violations: l.violations, p_auto_closed: !!l.autoClosed });
+      clearLocal(attemptId);
+      if (state === shown) go('participantDone', { title, result: { ...result, photos: result.photos + photoQueue.length } });
+    } catch (e) {
+      if (state !== shown) return;
+      if (sessionEnded(e)) return;
+      if (e.code === 'attempt_not_found') { clearLocal(attemptId); msg.textContent = Cloud.message(e); return; }
+      msg.textContent = `${Cloud.message(e)} Jawaban Anda aman di perangkat ini dan dikirim otomatis begitu tersambung.`;
+      again.hidden = false; again.disabled = false;
+      timer = setTimeout(send, 5000);
+    }
+  }
+  again.onclick = send;
+  send();
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -2423,20 +2546,15 @@ function mountZoomControls(target, host) {
 }
 
 function screenParticipantTest() {
-  const t = db.tests[state.code];
+  const t = state.test;
   const preview = !!state.preview;
-  const ctx = (!preview && examCtx && examCtx.code === state.code) ? examCtx : {
-    code: state.code, name: currentUser.name, email: currentUser.email, date: state.date,
-    secIndex: 0, answers: t.sections.map(s => s.questions.map(q => blankAnswer(q.type))),
-    qIndex: 0, remaining: t.sections[0].untimed ? null : t.sections[0].durationSec,
-    intro: !!t.sections[0].description,
-    violations: 0, autoClosed: false, snapshots: [],
-    stream: state.__stream || null, preview,
+  const ctx = {
+    attemptId: state.attemptId, code: state.code, preview,
+    secIndex: 0, qIndex: 0, answers: t.sections.map(s => s.questions.map(q => blankAnswer(q.type))),
+    remaining: t.sections[0].untimed ? null : t.sections[0].durationSec,
+    intro: !!t.sections[0].description, violations: 0, photos: 0,
+    ...state.start, stream: state.__stream || null, closed: false,
   };
-  if (!preview && ctx !== examCtx) {
-    if (state.resume) Object.assign(ctx, state.resume, { stream: state.__stream || null });
-    else recordEntry(t);
-  }
   examCtx = ctx;
 
   /* Bar dan kontrol berada di luar area soal, jadi tidak menutupi jawaban dan tidak ikut diperbesar. */
@@ -2451,6 +2569,7 @@ function screenParticipantTest() {
   const tools = document.createElement('div');
   tools.className = 'exam-tools';
   tools.innerHTML = `<span id="camlbl" role="status">${camNote}</span>`;
+  let offline = false;
   root.append(bar, tools);
   if (ctx.stream) bar.querySelector('video').srcObject = ctx.stream;
 
@@ -2466,6 +2585,34 @@ function screenParticipantTest() {
     el.hidden = ctx.intro || (t.showTimer === false && !preview);
     el.textContent = timerText() + (t.showTimer === false ? ' (tersembunyi)' : '');
     el.className = `exam-timer${ctx.remaining == null || t.showTimer === false ? ' exam-timer--text' : ''}${ctx.remaining != null && ctx.remaining <= 30 ? ' exam-timer--low' : ''}`;
+  }
+
+  /* Status koneksi dan foto berbagi satu tempat; koneksi putus lebih penting. */
+  function setNote(text) {
+    const el = tools.querySelector('#camlbl');
+    el.textContent = offline ? 'Koneksi terputus. Jawaban disimpan di perangkat ini.' : text || camNote;
+    el.classList.toggle('text-danger', offline);
+  }
+  const onOnline = (ok, e) => {
+    onOnline.failed = !ok;
+    if (e?.code === 'signed_out') { offline = true; tools.querySelector('#camlbl').textContent = 'Sesi berakhir. Jawaban disimpan di perangkat ini; masuk lagi untuk mengirimnya.'; return; }
+    if (offline === !ok) return;
+    offline = !ok; setNote();
+  };
+  if (!preview) ctx.sync = makeSync(ctx, {
+    onOnline,
+    onServerTime: left => { if (left != null && ctx.remaining != null && Math.abs(left - ctx.remaining) > 2) { ctx.remaining = Math.max(0, left); updateTimer(); } },
+    onGone: e => {
+      stopExam();
+      clearLocal(ctx.attemptId);
+      go('participantEntry');
+      toast(e ? Cloud.message(e) : 'Tes ini sudah dikirim dari perangkat lain.');
+    },
+  });
+  function saveProgress(delay) {
+    if (preview) return;
+    saveLocal(ctx);
+    ctx.sync.push(delay);
   }
 
   const wrap = document.createElement('main');
@@ -2490,7 +2637,7 @@ function screenParticipantTest() {
     ctx.remaining = sec.untimed ? null : sec.durationSec;
     ctx.intro = !!sec.description;
     closeDialogs();
-    saveProgress();
+    saveProgress(0);
   }
 
   function timerText() { return ctx.remaining == null ? 'Tanpa batas waktu' : fmtClock(ctx.remaining).replace(/^00:(?=\d\d:)/, ''); }
@@ -2530,7 +2677,7 @@ function screenParticipantTest() {
         <p class="text-sm text-secondary">${sec.questions.length} soal${t.showTimer === false ? '' : ` · ${sec.untimed ? 'tanpa batas waktu' : `waktu ${fmtClock(sec.durationSec)} (mulai berjalan setelah Anda menekan Mulai)`}`}</p>
         <div class="nav-row"><span></span><button class="btn btn-primary" id="startSec">Mulai</button></div>
       </div>`;
-    wrap.querySelector('#startSec').onclick = () => { ctx.intro = false; saveProgress(); drawExam(); };
+    wrap.querySelector('#startSec').onclick = () => { ctx.intro = false; saveProgress(0); drawExam(); };
     wirePreview();
     updateBar();
   }
@@ -2728,7 +2875,8 @@ function screenParticipantTest() {
     if (ctx.intro || ctx.remaining == null) return;
     ctx.remaining--;
     updateTimer();
-    if (ctx.remaining % 5 === 0) saveProgress();
+    if (!preview && ctx.remaining % 5 === 0) saveLocal(ctx);
+    if (ctx.remaining % 30 === 0) saveProgress();
     if (preview && ctx.remaining <= 0) { ctx.remaining = 0; return; }
     if (ctx.remaining <= 0) {
       if (ctx.secIndex < t.sections.length - 1) {
@@ -2755,10 +2903,12 @@ function screenParticipantTest() {
         canvas.width  = video.videoWidth  || 160;
         canvas.height = video.videoHeight || 120;
         canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-        ctx.snapshots.push({ t: Date.now(), data: canvas.toDataURL('image/jpeg', 0.5) });
-        const lbl = document.getElementById('camlbl');
-        if (lbl) { lbl.textContent = 'Foto tersimpan'; setTimeout(() => { lbl.textContent = camNote; }, 1200); }
-        saveProgressSnaps();
+        canvas.toBlob(blob => {
+          if (!blob) return;
+          photoQueue.push({ id: ctx.attemptId, blob, t: Date.now() });
+          sendPhotos();
+          setNote('Foto diambil'); setTimeout(setNote, 1200);
+        }, 'image/jpeg', 0.5);
       } catch (e) { /* ignore */ }
     }, ms);
   }
@@ -2767,7 +2917,7 @@ function screenParticipantTest() {
   function onVisChange() {
     if (document.hidden && !pageLeaving) {
       ctx.violations++;
-      saveProgress();
+      saveProgress(0);
       const max = maxViolationsOf(t);
       max > 0 && ctx.violations >= max ? finishExam(true) : drawExam(true);
     }
@@ -2776,13 +2926,26 @@ function screenParticipantTest() {
   window.__ruangtesVis = onVisChange;
   if (!preview) document.addEventListener('visibilitychange', onVisChange);
 
-  function finishExam(autoClosed) {
+  function stopExam() {
+    ctx.closed = true;
     clearInterval(examTimer);
     clearInterval(snapTimer);
     document.removeEventListener('visibilitychange', window.__ruangtesVis);
     ctx.stream?.getTracks().forEach(tr => tr.stop());
     closeDialogs();
+    examCtx = null;
+  }
 
+  function finishExam(autoClosed) {
+    if (ctx.closed) return;
+    stopExam();
+    if (!preview) {
+      saveLocal(ctx, { finished: true, autoClosed });
+      go('participantSending', { attemptId: ctx.attemptId, title: t.title });
+      return;
+    }
+
+    /* Pratinjau admin: dinilai di sini karena tidak ada yang dikirim ke server */
     let score = 0, max = 0;
     t.sections.forEach((sec, si) => sec.questions.forEach((q, qi) => {
       if (sec.kind === 'example') return;
@@ -2801,48 +2964,14 @@ function screenParticipantTest() {
       }
     }));
 
-    if (preview) {
-      examCtx = null;
-      go('participantDone', {
-        preview: true, code: t.code,
-        result: { score, maxScore: max, violations: 0, autoClosed: false }, title: t.title,
-        showScore: t.showScore, useIqNorm: t.useIqNorm, iqNormTable: t.iqNormTable,
-      });
-      return;
-    }
-    clearProgress(ctx.email, ctx.code);
-    const cur = db.tests[t.code] || t;      /* sinkronisasi bisa mengganti objek tes selama pengerjaan */
-    const ri = cur.results.length;
-    const result = {
-      name: ctx.name, email: ctx.email, date: ctx.date,
-      submittedAt: Date.now(), score, maxScore: max,
-      violations: ctx.violations, autoClosed, maxViolations: maxViolationsOf(t),
-      answers: ctx.answers, snapshots: ctx.snapshots,
-    };
-    cur.results.push(result);
-    saveDB();
-    if (window.Cloud?.state.configured && ctx.snapshots.length) {
-      Cloud.uploadSnapshots(t.code, ri, ctx.snapshots).then(uploaded => {
-        const res = (db.tests[t.code] || cur).results.find(x => x.submittedAt === result.submittedAt && x.email === result.email);
-        if (res) { res.snapshots = uploaded; saveDB(); }
-      });
-    } else if (window.Drive?.state?.connected && ctx.snapshots.length) {
-      Drive.uploadSnapshots(t.code, ri, ctx.snapshots).then(uploaded => {
-        cur.results[ri].snapshots = uploaded;
-        saveDB();
-      });
-    }
-    examCtx = null;
     go('participantDone', {
-      result, title: t.title,
-      showScore: t.showScore, useIqNorm: t.useIqNorm, iqNormTable: t.iqNormTable,
+      preview: true, code: t.code, title: t.title,
+      result: { showScore: t.showScore, iq: computeIQ(t, score), percent: max > 0 ? Math.round(score / max * 100) : null, violations: 0, autoClosed: false },
     });
   }
 
-  saveProgress();
+  saveProgress(0);
   if (state.resume && maxViolationsOf(t) > 0 && ctx.violations >= maxViolationsOf(t)) { finishExam(true); return; }
-
-  window.__ruangtesFinish = () => { clearInterval(examTimer); clearInterval(snapTimer); };
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -2853,7 +2982,7 @@ function screenParticipantDone() {
   const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   const r   = state.result;
-  const iq  = state.useIqNorm ? computeIQ({ useIqNorm: true, iqNormTable: state.iqNormTable }, r.score) : null;
+  const iq  = r.iq ?? null;
   const cat = iq != null ? iqCategory(iq) : null;
   const preview = !!state.preview;
   wrap.innerHTML = `
@@ -2861,13 +2990,13 @@ function screenParticipantDone() {
     <div class="card narrow" style="margin:var(--sp-7) auto;text-align:center;padding:var(--sp-7) var(--sp-6);">
       <div class="text-sm text-tertiary" style="margin-bottom:var(--sp-2);">${esc(state.title)}</div>
       <h1 style="font-size:var(--text-2xl);margin:0 0 var(--sp-5);">Tes selesai</h1>
-      ${state.showScore
+      ${r.showScore
         ? (iq != null
             ? `<div class="result-score" style="margin-bottom:var(--sp-2);">${iq}</div>
                <div class="text-xs text-tertiary" style="margin-bottom:var(--sp-3);">Skor IQ</div>
                ${cat ? `<div class="badge badge-teal" style="font-size:var(--text-sm);padding:var(--sp-1) var(--sp-3);margin-bottom:var(--sp-4);">${esc(cat)}</div>` : ''}`
-            : (r.maxScore > 0
-                ? `<div class="result-score" style="margin-bottom:var(--sp-2);">${Math.round(r.score / r.maxScore * 100)}</div>
+            : (r.percent != null
+                ? `<div class="result-score" style="margin-bottom:var(--sp-2);">${r.percent}</div>
                    <div class="text-xs text-tertiary" style="margin-bottom:var(--sp-4);">Nilai (skala 0–100)</div>`
                 : `<p class="text-secondary" style="margin:0 0 var(--sp-4);">Terima kasih sudah menyelesaikan tes.</p>`))
         : `<p class="text-secondary" style="font-size:var(--text-base);margin:0 0 var(--sp-5);max-width:300px;margin-left:auto;margin-right:auto;">Terima kasih sudah menyelesaikan tes. Hasil akan diinformasikan oleh penyelenggara.</p>`}
@@ -2876,7 +3005,7 @@ function screenParticipantDone() {
         : r.violations > 0
           ? `<div class="note note-warn" style="text-align:left;margin-bottom:var(--sp-4);">Terdeteksi ${r.violations} kali berpindah tab selama pengerjaan.</div>`
           : ''}
-      <p class="text-sm text-tertiary" style="margin:0 0 var(--sp-5);">${preview ? 'Ini hanya pratinjau — tidak ada hasil yang disimpan.' : `Jawaban${r.snapshots?.length ? ' dan foto kamera' : ''} sudah tersimpan dan dapat ditinjau oleh penyelenggara.`}</p>
+      <p class="text-sm text-tertiary" style="margin:0 0 var(--sp-5);">${preview ? 'Ini hanya pratinjau — tidak ada hasil yang disimpan.' : `Jawaban${r.photos > 0 ? ' dan foto kamera' : ''} sudah tersimpan dan dapat ditinjau oleh penyelenggara.`}</p>
       <button class="btn btn-secondary" id="homeBtn">${preview ? 'Kembali ke hasil tes' : 'Kembali ke beranda'}</button>
     </div>
   `;
@@ -2903,48 +3032,47 @@ const SCREENS = {
   participantConsent:     screenParticipantConsent,
   participantResume:      screenParticipantResume,
   participantTest:        screenParticipantTest,
+  participantSending:     screenParticipantSending,
   participantDone:        screenParticipantDone,
 };
-
-applyTheme();
-/* Setelah dimuat ulang, kembali ke tempat yang masuk akal: tes berjalan, daftar tes, atau dasbor. */
-if (currentUser?.role === 'admin' && isAdminPath()) state = { screen: 'adminDashboard' };
-else if (currentUser?.role === 'peserta' && !isAdminPath()) {
-  const running = findProgress(currentUser.email)[0];
-  state = running ? { screen: 'participantResume', code: running.code } : { screen: 'participantEntry' };
-}
-render();
 
 /* Tombol Back/Forward browser mengikuti alamat: /admin atau halaman peserta */
 window.addEventListener('popstate', () => {
   if (examCtx) leaveExam();
-  if (isAdminPath()) state = currentUser?.role === 'admin' ? { screen: 'adminDashboard' } : { screen: 'authView', mode: 'login', roleHint: 'admin' };
+  goHomeFor(isAdminPath());
+});
+function goHomeFor(admin) {
+  if (admin) state = currentUser?.role === 'admin' ? { screen: 'adminDashboard' } : { screen: 'authView', mode: 'login', roleHint: 'admin' };
   else state = currentUser?.role === 'peserta' ? { screen: 'participantEntry' } : { screen: 'home' };
   render();
-});
-syncFromCloud().then(changed => { if (changed && LIST_SCREENS.includes(state.screen)) render(); });
-
-/* ────────────────────────────────────────────────────────────
-   DRIVE INIT
-   ──────────────────────────────────────────────────────────── */
-if (window.Drive) {
-  Drive.init(state => {
-    render();
-    if (state.connected && !state.syncing) {
-      Drive.load().then(remote => {
-        if (!remote) return;
-        /* Merge: remote is source of truth; local adds any results not yet in remote */
-        Object.entries(remote.tests || {}).forEach(([code, remoteTest]) => {
-          const local = db.tests[code];
-          if (!local) { db.tests[code] = remoteTest; return; }
-          const remoteIds = new Set((remoteTest.results||[]).map(r => r.submittedAt));
-          (local.results||[]).forEach(r => { if (!remoteIds.has(r.submittedAt)) remoteTest.results.push(r); });
-          db.tests[code] = remoteTest;
-        });
-        (Object.entries(remote.users || {})).forEach(([k, v]) => { db.users[k] = db.users[k] || v; });
-        saveDB();
-        render();
-      });
-    }
-  });
 }
+
+function bootMessage(text, retry) {
+  root.innerHTML = `<main class="shell empty" style="margin:auto;"><p role="status">${esc(text)}</p>${retry ? '<button class="btn btn-secondary" id="retry" style="margin-top:var(--sp-4);">Coba lagi</button>' : ''}</main>`;
+  if (retry) root.querySelector('#retry').onclick = boot;
+}
+
+/* Pulihkan sesi setelah halaman dimuat ulang, lalu kembali ke tempat yang masuk akal. */
+async function boot() {
+  applyTheme();
+  if (!Cloud.configured) { bootMessage('Situs ini belum terhubung ke server. Isi js/config.js (lihat README).'); return; }
+  if (!Cloud.signedIn) { goHomeFor(isAdminPath()); return; }
+  bootMessage('Memuat…');
+  try {
+    const u = await Cloud.profile();
+    if (u.role === 'admin') await refreshAdmin();
+    currentUser = u;
+    if (u.role === 'peserta' && !isAdminPath()) {
+      const { running } = await Cloud.rpc('my_tests');
+      const unsent = running.find(x => loadLocal(x.id)?.finished);
+      if (unsent) { resumeSending(unsent); return; }
+      if (running.length) { go('participantResume', { run: running[0] }); return; }
+    }
+    goHomeFor(isAdminPath());
+  } catch (e) {
+    if (e.code === 'signed_out') { currentUser = null; goHomeFor(isAdminPath()); }
+    else bootMessage(Cloud.message(e), true);
+  }
+}
+cleanStorage();
+boot();

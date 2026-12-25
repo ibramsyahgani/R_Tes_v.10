@@ -1,14 +1,39 @@
 # Ruang Tes (R_Tes_v.10)
 
-Platform psikotes daring (SPA statis, deploy di Vercel).
+Platform psikotes daring. Situs statis di Vercel, dengan login, data, dan foto kamera di Supabase.
 
-## Agar data sama di semua browser (Supabase)
+## Keamanan singkat
 
-1. Buat project di https://supabase.com.
-2. Buka **SQL Editor**, jalankan isi `supabase.sql`.
-3. Salin **Project URL** dan **anon public key** (Project Settings → API) ke `js/config.js`.
-4. Deploy ulang. Setelah itu akun, tes, hasil, dan foto kamera tersimpan di Supabase.
+- Login memakai Supabase Auth. Kata sandi disimpan sebagai hash.
+- Peserta tidak bisa membaca tabel. Fungsi server mengirim soal **tanpa kunci jawaban**, dan skor dihitung di server.
+- Server mencatat waktu tiap bagian. Jawaban yang masuk terlambat tetap diterima, tetapi ditandai untuk admin.
+- Foto kamera ada di bucket privat. Admin membukanya lewat tautan sementara.
+- Peran admin hanya bisa diberikan dari SQL Editor Supabase.
+- Deteksi pindah tab berjalan di browser peserta, jadi bisa diakali orang yang paham teknis. Anggap sebagai petunjuk, bukan bukti.
 
-Tanpa konfigurasi, aplikasi tetap jalan tetapi data hanya di `localStorage` browser.
+`js/config.js` hanya berisi alamat dan kunci *publishable*, yang memang boleh terlihat. Jangan pernah menaruh *service_role* / *secret key* di repo ini.
 
-Catatan: ini sinkronisasi data saja. Kata sandi masih plaintext dan login masih diperiksa di sisi klien; policy di `supabase.sql` mengizinkan akses anon. Untuk produksi, pindahkan auth ke Supabase Auth.
+## Memasang dari awal
+
+1. Buat project di https://supabase.com, lalu jalankan `supabase/1_skema.sql` di **SQL Editor**.
+2. **Authentication → Users → Add user**: buat akun Anda, centang *Auto Confirm User*.
+3. Jadikan admin: `select private.make_admin('email@anda.id');`
+4. Isi `js/config.js`, lalu deploy. Admin masuk lewat `/admin`.
+
+Peserta bisa dibuatkan akun oleh admin, atau mendaftar sendiri. Untuk pendaftaran sendiri, atur **Authentication → Sign In / Providers → Email**:
+
+- *Confirm email* aktif: lebih aman, tetapi butuh SMTP sendiri karena email bawaan Supabase sangat dibatasi.
+- *Confirm email* mati: langsung bisa masuk, tetapi alamat email tidak terbukti milik pendaftar.
+- *Allow new users to sign up* mati: hanya admin yang bisa membuat akun.
+
+## Pindah dari versi lama (`app_state`)
+
+Lakukan saat tidak ada tes berlangsung, berurutan:
+
+1. `supabase/1_skema.sql`
+2. `supabase/2_pindah_data.sql`: menutup akses lama, memindahkan data, dan menampilkan kata sandi baru peserta **sekali saja**
+3. `supabase/3_periksa.sql`: semua baris harus cocok
+4. Buat admin (langkah 2 dan 3 di atas), lalu deploy versi baru
+5. Setelah yakin semuanya berjalan: `supabase/4_hapus_data_lama.sql` (permanen)
+
+Project Supabase paket gratis berhenti otomatis bila lama tidak dipakai. Aktifkan lagi dari dasbor Supabase sebelum jadwal tes.
