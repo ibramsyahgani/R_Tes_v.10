@@ -94,6 +94,14 @@ function clearTombstone(kind, key) {
 let db = loadDB();
 let currentUser = null; /* { email, name, role } */
 
+/* Sesi bertahan saat halaman dimuat ulang, berakhir saat tab ditutup. Hanya email yang disimpan. */
+const SESSION_KEY = 'ruangtes_session';
+function setUser(u) {
+  currentUser = u ? { email: u.email, name: u.name, role: u.role } : null;
+  try { u ? sessionStorage.setItem(SESSION_KEY, u.email) : sessionStorage.removeItem(SESSION_KEY); } catch (e) { /* */ }
+}
+try { const u = db.users[sessionStorage.getItem(SESSION_KEY)]; if (u) setUser(u); } catch (e) { /* */ }
+
 /* ────────────────────────────────────────────────────────────
    THEME
    ──────────────────────────────────────────────────────────── */
@@ -110,10 +118,10 @@ function cycleTheme() {
   theme = theme === 'system' ? 'light' : theme === 'light' ? 'dark' : 'system';
   try { localStorage.setItem(THEME_KEY, theme); } catch (e) { /* */ }
   applyTheme();
-  render();
+  const b = document.getElementById('themeBtn');
+  if (b) b.textContent = `Tampilan: ${themeLabel()}`;
 }
 
-function themeIcon()  { return theme === 'light' ? '☀️' : theme === 'dark' ? '🌙' : '🖥️'; }
 function themeLabel() { return theme === 'light' ? 'Terang' : theme === 'dark' ? 'Gelap' : 'Sistem'; }
 
 /* ────────────────────────────────────────────────────────────
@@ -330,7 +338,7 @@ let state = /^\/admin\/?$/.test(location.pathname)
 const root = document.getElementById('app');
 
 const ADMIN_SCREENS     = ['adminDashboard','adminCreateTest','adminTestCreated','adminResults','adminResultDetail','adminParticipants','adminInvite','adminParticipantProfile'];
-const PESERTA_SCREENS   = ['participantEntry','participantConsent','participantTest','participantDone'];
+const PESERTA_SCREENS   = ['participantEntry','participantConsent','participantResume','participantTest','participantDone'];
 
 /* ── Pratinjau admin: melihat tes dari sudut pandang peserta ── */
 function startPreview(code) {
@@ -370,7 +378,6 @@ function syncUrl(screen, extra) {
 
 function go(screen, extra) {
   syncUrl(screen, extra);
-  if (state.screen === 'participantTest' && screen !== 'participantTest') removeZoomControls();
   if (state.preview && state.screen === 'participantTest' && screen !== 'participantTest') {
     clearInterval(examTimer); clearInterval(snapTimer); examCtx = null;
   }
@@ -386,13 +393,14 @@ function go(screen, extra) {
 function render() {
   root.innerHTML = '';
   if (ADMIN_SCREENS.includes(state.screen) && !(currentUser?.role === 'admin')) {
-    screenAuth('login', 'admin'); return;
+    screenAuth('login', 'admin'); root.appendChild(buildFooter()); return;
   }
   const adminPreview = state.preview && currentUser?.role === 'admin';
   if (PESERTA_SCREENS.includes(state.screen) && !(currentUser?.role === 'peserta' || adminPreview)) {
-    screenAuth('login', 'peserta'); return;
+    screenAuth('login', 'peserta'); root.appendChild(buildFooter()); return;
   }
   SCREENS[state.screen]?.();
+  if (state.screen !== 'participantTest' && !root.querySelector('.foot')) root.appendChild(buildFooter());
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -401,49 +409,54 @@ function render() {
 function buildTopbar(activeKey) {
   const bar = document.createElement('header');
   bar.className = 'topbar';
+  const admin = currentUser?.role === 'admin';
+  const dash = admin ? 'Dasbor' : 'Tes saya';
+  const ds = window.Drive?.state;
+  const drive = !admin || !ds?.configured ? ''
+    : ds.syncing ? '<button type="button" disabled>Menyinkronkan Google Drive…</button>'
+    : ds.connected ? '<button type="button" data-r="driveOut">Putuskan Google Drive</button>'
+    : '<button type="button" data-r="driveIn">Hubungkan Google Drive</button>';
   bar.innerHTML = `
-    <div class="brand" id="brandHome">
-      <div class="brand__mark">R</div>
-      <div>
-        <div class="brand__name">Ruang Tes</div>
-        <div class="brand__tagline">Platform psikotes daring</div>
-      </div>
-    </div>
-    <nav class="topbar-nav">
-      <button class="nav-btn ${activeKey === 'home' ? 'nav-btn--active' : ''}" data-r="home">Beranda</button>
-      <button class="nav-btn" data-r="theme" title="Tema: ${themeLabel()}">${themeIcon()} ${themeLabel()}</button>
-      ${window.Drive ? (() => {
-        const ds = Drive.state;
-        if (!ds.configured) return '';
-        if (ds.syncing) return `<span class="nav-btn" style="opacity:.6;cursor:default">⏳ Drive…</span>`;
-        if (ds.connected) return `<button class="nav-btn" data-r="driveOut" title="Putuskan Google Drive">☁️ Terhubung</button>`;
-        return `<button class="nav-btn" data-r="driveIn" title="Hubungkan Google Drive">☁️ Drive</button>`;
-      })() : ''}
-      ${currentUser ? `
-        <span class="topbar-who">
-          <b>${esc(currentUser.name)}</b>
-          <span class="role-chip">${currentUser.role === 'admin' ? 'Admin' : 'Peserta'}</span>
-        </span>
-        <button class="nav-btn ${activeKey !== 'home' ? 'nav-btn--active' : ''}" data-r="dash">
-          ${currentUser.role === 'admin' ? 'Dasbor' : 'Tes saya'}
-        </button>
-        <button class="nav-btn nav-btn--danger" data-r="logout">Keluar</button>
-      ` : `
-        <button class="nav-btn" data-r="login">Masuk</button>
-      `}
-    </nav>
-  `;
-  bar.querySelector('#brandHome').onclick = () => go('home');
+    <div class="topbar__in">
+      <button type="button" class="brand" data-r="home" aria-label="Ruang Tes, ke beranda">
+        <span class="brand__mark" aria-hidden="true">R</span>Ruang Tes
+      </button>
+      <nav class="topbar-nav" aria-label="Utama">
+        ${currentUser ? `
+          <button type="button" class="nav-btn" data-r="dash" ${activeKey === 'admin' || activeKey === 'peserta' ? 'aria-current="page"' : ''}>${dash}</button>
+          <div class="acct">
+            <button type="button" class="acct__btn" id="acctBtn" aria-expanded="false" aria-controls="acctMenu" aria-label="Akun ${esc(currentUser.name)}">
+              <span aria-hidden="true">${esc((currentUser.name || '?').trim().charAt(0).toUpperCase())}</span>
+            </button>
+            <div class="menu" id="acctMenu" hidden>
+              <div class="menu__who"><b>${esc(currentUser.name)}</b><span>${admin ? 'Admin' : 'Peserta'} · ${esc(currentUser.email)}</span></div>
+              ${drive}
+              <button type="button" class="is-danger" data-r="logout">Keluar</button>
+            </div>
+          </div>` : activeKey === 'auth' ? '' : `
+          <button type="button" class="nav-btn" data-r="login">Masuk</button>`}
+      </nav>
+    </div>`;
+  const acct = bar.querySelector('#acctBtn'), menu = bar.querySelector('#acctMenu');
+  if (acct) {
+    const toggle = open => {
+      menu.hidden = !open;
+      acct.setAttribute('aria-expanded', open);
+      document[open ? 'addEventListener' : 'removeEventListener']('click', outside);
+    };
+    const outside = e => { if (!bar.isConnected || !e.target.closest('.acct')) toggle(false); };
+    acct.onclick = () => toggle(menu.hidden);
+    bar.addEventListener('keydown', e => { if (e.key === 'Escape' && !menu.hidden) { toggle(false); acct.focus(); } });
+  }
   bar.querySelectorAll('[data-r]').forEach(b => {
     b.onclick = () => {
       const r = b.dataset.r;
       if (r === 'home') go('home');
-      else if (r === 'theme') cycleTheme();
       else if (r === 'login') go('authView', { mode: 'login' });
       else if (r === 'dash') go(currentUser.role === 'admin' ? 'adminDashboard' : 'participantEntry');
       else if (r === 'logout') {
         const wasAdmin = currentUser?.role === 'admin';
-        currentUser = null;
+        setUser(null);
         wasAdmin ? go('authView', { mode: 'login', roleHint: 'admin' }) : go('home');
       }
       else if (r === 'driveIn' && window.Drive) Drive.signIn();
@@ -453,6 +466,43 @@ function buildTopbar(activeKey) {
   return bar;
 }
 
+function buildFooter() {
+  const f = document.createElement('footer');
+  f.className = 'foot';
+  f.innerHTML = `<span>Ruang Tes, platform psikotes daring</span>
+    <button type="button" id="themeBtn">Tampilan: ${themeLabel()}</button>`;
+  f.querySelector('#themeBtn').onclick = cycleTheme;
+  return f;
+}
+
+/* Tabel berubah menjadi daftar di layar sempit; tiap sel butuh nama kolomnya sendiri. */
+new MutationObserver(() => {
+  root.querySelectorAll('table').forEach(tb => {
+    const heads = [...tb.querySelectorAll('thead th')].map(h => h.textContent);
+    tb.querySelectorAll('tbody tr').forEach(tr => [...tr.cells].forEach((td, i) => { if (!td.dataset.l) td.dataset.l = heads[i] || ''; }));
+  });
+}).observe(root, { childList: true, subtree: true });
+
+/* ── Dialog konfirmasi. Menghasilkan true bila aksi disetujui; Esc = batal. ── */
+function askConfirm({ title, body, ok, cancel, preferCancel }) {
+  return new Promise(resolve => {
+    const d = document.createElement('dialog');
+    d.className = 'alert';
+    d.setAttribute('aria-labelledby', 'alertT');
+    d.innerHTML = `<h2 id="alertT">${esc(title)}</h2><p>${esc(body)}</p>
+      <div class="alert__row">
+        <button type="button" class="btn ${preferCancel ? 'btn-primary' : 'btn-secondary'}" data-v="">${esc(cancel)}</button>
+        <button type="button" class="btn ${preferCancel ? 'btn-secondary' : 'btn-primary'}" data-v="ok">${esc(ok)}</button>
+      </div>`;
+    d.querySelectorAll('button').forEach(b => b.onclick = () => d.close(b.dataset.v));
+    d.addEventListener('cancel', () => { d.returnValue = ''; });
+    d.addEventListener('close', () => { const v = d.returnValue === 'ok'; d.remove(); resolve(v); });
+    document.body.appendChild(d);
+    d.showModal();
+  });
+}
+function closeDialogs() { document.querySelectorAll('dialog.alert').forEach(d => d.close('')); }
+
 /* ────────────────────────────────────────────────────────────
    AUTH
    ──────────────────────────────────────────────────────────── */
@@ -460,20 +510,31 @@ function screenAuth(forceMode, roleHint) {
   root.appendChild(buildTopbar('auth'));
   let mode = forceMode || state.mode || 'login';
   const isAdminPage = roleHint === 'admin';   /* hanya benar di alamat /admin */
-  let showPw = false;
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen';
   root.appendChild(wrap);
+
+  /* Ubah jenis kolomnya saja; isian yang sudah diketik tidak boleh hilang. */
+  function wirePw() {
+    const btn = wrap.querySelector('#pwt'), inp = btn.parentElement.querySelector('input');
+    btn.onclick = () => {
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      btn.textContent = show ? 'Sembunyikan' : 'Lihat';
+      btn.setAttribute('aria-pressed', show);
+    };
+  }
 
   function draw() {
     if (mode === 'login') {
       wrap.innerHTML = `
         <div class="auth-wrap">
           <div class="card">
-            <h2 style="font-size:var(--text-2xl);margin:0 0 var(--sp-1);">Masuk ke Ruang Tes</h2>
+            <h1 style="font-size:var(--text-2xl);margin:0 0 var(--sp-1);">Masuk ke Ruang Tes</h1>
             <p class="text-secondary text-sm" style="margin:0 0 var(--sp-5);">
               ${isAdminPage ? 'Halaman ini hanya untuk admin.' : 'Masuk dengan akun peserta untuk mengikuti tes.'}
             </p>
+            <form id="authForm" novalidate>
             <div class="form-group">
               <label class="form-label" for="lEmail">Email</label>
               <input class="form-field" type="email" id="lEmail" placeholder="nama@email.com" autocomplete="email">
@@ -481,18 +542,19 @@ function screenAuth(forceMode, roleHint) {
             <div class="form-group">
               <label class="form-label" for="lPw">Kata sandi</label>
               <div class="pw-wrap">
-                <input class="form-field" type="${showPw ? 'text' : 'password'}" id="lPw" autocomplete="current-password">
-                <button type="button" class="pw-toggle" id="pwt">${showPw ? 'Sembunyikan' : 'Lihat'}</button>
+                <input class="form-field" type="password" id="lPw" autocomplete="current-password">
+                <button type="button" class="pw-toggle" id="pwt" aria-pressed="false">Lihat</button>
               </div>
             </div>
-            <div id="err" class="form-error" style="display:none;"></div>
-            <button class="btn btn-primary btn-block" id="submit">Masuk</button>
+            <div id="err" class="form-error" role="alert" style="display:none;"></div>
+            <button type="submit" class="btn btn-primary btn-block" id="submit">Masuk</button>
+            </form>
             ${isAdminPage ? '' : `
             <p class="text-sm text-secondary" style="text-align:center;margin-top:var(--sp-4);">
               Belum punya akun? <button class="link-btn" id="toReg">Daftar</button>
             </p>`}
             <hr class="divider">
-            <p class="text-xs text-tertiary" style="text-align:center;margin:0 0 var(--sp-2);">Coba cepat:</p>
+            <p class="text-xs text-tertiary" style="text-align:center;margin:0 0 var(--sp-2);">Hanya ingin mencoba?</p>
             <div style="display:flex;gap:var(--sp-2);justify-content:center;">
               ${isAdminPage
                 ? '<button class="btn btn-secondary btn-sm" id="seedAdmin">Akun admin contoh</button>'
@@ -500,7 +562,7 @@ function screenAuth(forceMode, roleHint) {
             </div>
           </div>
         </div>`;
-      wrap.querySelector('#pwt').onclick = () => { showPw = !showPw; draw(); };
+      wirePw();
       wrap.querySelector('#toReg')?.addEventListener('click', () => { mode = 'register'; draw(); });
       wrap.querySelector('#seedAdmin')?.addEventListener('click', () => {
         ensureSeedUsers();
@@ -512,7 +574,8 @@ function screenAuth(forceMode, roleHint) {
         wrap.querySelector('#lEmail').value = 'peserta@ruangtes.id';
         wrap.querySelector('#lPw').value = 'peserta123';
       });
-      wrap.querySelector('#submit').onclick = async () => {
+      wrap.querySelector('#authForm').onsubmit = async e => {
+        e.preventDefault();
         const email = wrap.querySelector('#lEmail').value.trim().toLowerCase();
         const pw    = wrap.querySelector('#lPw').value;
         const errEl = wrap.querySelector('#err');
@@ -528,15 +591,16 @@ function screenAuth(forceMode, roleHint) {
           return;
         }
         errEl.style.display = 'none';
-        currentUser = { email: u.email, name: u.name, role: u.role };
+        setUser(u);
         go(u.role === 'admin' ? 'adminDashboard' : 'participantEntry');
       };
     } else {
       wrap.innerHTML = `
         <div class="auth-wrap">
           <div class="card">
-            <h2 style="font-size:var(--text-2xl);margin:0 0 var(--sp-1);">Buat akun</h2>
+            <h1 style="font-size:var(--text-2xl);margin:0 0 var(--sp-1);">Buat akun</h1>
             <p class="text-secondary text-sm" style="margin:0 0 var(--sp-4);">Daftar sebagai peserta untuk mengikuti tes.</p>
+            <form id="authForm" novalidate>
             <div class="form-group">
               <label class="form-label" for="rName">Nama lengkap</label>
               <input class="form-field" type="text" id="rName" placeholder="Nama sesuai identitas" autocomplete="name">
@@ -548,32 +612,37 @@ function screenAuth(forceMode, roleHint) {
             <div class="form-group">
               <label class="form-label" for="rPw">Kata sandi</label>
               <div class="pw-wrap">
-                <input class="form-field" type="${showPw ? 'text' : 'password'}" id="rPw" autocomplete="new-password">
-                <button type="button" class="pw-toggle" id="pwt">${showPw ? 'Sembunyikan' : 'Lihat'}</button>
+                <input class="form-field" type="password" id="rPw" autocomplete="new-password">
+                <button type="button" class="pw-toggle" id="pwt" aria-pressed="false">Lihat</button>
               </div>
             </div>
-            <div id="err" class="form-error" style="display:none;"></div>
-            <button class="btn btn-primary btn-block" id="submit">Daftar</button>
+            <div id="err" class="form-error" role="alert" style="display:none;"></div>
+            <button type="submit" class="btn btn-primary btn-block" id="submit">Daftar</button>
+            </form>
             <p class="text-sm text-secondary" style="text-align:center;margin-top:var(--sp-4);">
               Sudah punya akun? <button class="link-btn" id="toLogin">Masuk</button>
             </p>
           </div>
         </div>`;
-      wrap.querySelector('#pwt').onclick = () => { showPw = !showPw; draw(); };
+      wirePw();
       wrap.querySelector('#toLogin').onclick = () => { mode = 'login'; draw(); };
-      wrap.querySelector('#submit').onclick = async () => {
+      wrap.querySelector('#authForm').onsubmit = async e => {
+        e.preventDefault();
         const name  = wrap.querySelector('#rName').value.trim();
         const email = wrap.querySelector('#rEmail').value.trim().toLowerCase();
         const pw    = wrap.querySelector('#rPw').value;
         const errEl = wrap.querySelector('#err');
         if (!name || !email || !pw) { errEl.textContent = 'Semua kolom wajib diisi.'; errEl.style.display = 'block'; return; }
+        const btn = wrap.querySelector('#submit');
+        btn.disabled = true; btn.textContent = 'Membuat akun…';
         await syncFromCloud();
+        btn.disabled = false; btn.textContent = 'Daftar';
         if (db.users[email]) { errEl.textContent = 'Email ini sudah terdaftar. Silakan masuk.'; errEl.style.display = 'block'; return; }
         clearTombstone('users', email);
         db.users[email] = { email, name, password: pw, role: 'peserta', createdAt: Date.now() };
         saveDB();
         await Cloud?.flush(db);
-        currentUser = { email, name, role: 'peserta' };
+        setUser(db.users[email]);
         go('participantEntry');
       };
     }
@@ -594,21 +663,20 @@ function ensureSeedUsers() {
    ──────────────────────────────────────────────────────────── */
 function screenHome() {
   root.appendChild(buildTopbar('home'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   wrap.innerHTML = `
     <div class="hero">
-      <h1 class="hero-title">Saatnya menunjukkan<br>potensi terbaik Anda.</h1>
-      <p class="hero-lede">Ruang Tes adalah platform untuk mengerjakan psikotes secara daring. Masuk dengan akun Anda, masukkan kode voucher dari penyelenggara, lalu kerjakan dengan tenang dari mana saja.</p>
-      <div class="gate-grid">
-        <div class="gate-card">
-          <span class="gate-tag">Peserta</span>
-          <h2>Mulai psikotes</h2>
-          <p>Masuk dengan akun Anda, lalu masukkan kode voucher yang diberikan oleh penyelenggara.</p>
-          <button class="btn btn-primary" id="toPeserta">Masuk &amp; mulai psikotes</button>
-        </div>
-      </div>
+      <h1 class="hero-title">Tunjukkan potensi terbaik Anda.</h1>
+      <p class="hero-lede">Kerjakan psikotes secara daring, dengan tenang, dari mana saja.</p>
+      <button class="btn btn-primary btn-lg" id="toPeserta">Mulai psikotes</button>
     </div>
+    <div class="puzzle" aria-hidden="true"><span>2</span><span>4</span><span>8</span><span>16</span><b>?</b></div>
+    <ol class="steps">
+      <li><h2>Masuk</h2><p>Pakai akun peserta Anda, atau daftar dulu bila belum punya.</p></li>
+      <li><h2>Masukkan kode</h2><p>Kode voucher diberikan oleh penyelenggara tes.</p></li>
+      <li><h2>Kerjakan</h2><p>Jawaban tersimpan selama Anda mengerjakan.</p></li>
+    </ol>
   `;
   root.appendChild(wrap);
   wrap.querySelector('#toPeserta').onclick = () => routeAuth('peserta');
@@ -616,8 +684,7 @@ function screenHome() {
 
 function routeAuth(role) {
   if (currentUser?.role === role) { go(role === 'admin' ? 'adminDashboard' : 'participantEntry'); return; }
-  root.innerHTML = '';
-  screenAuth('login', role);
+  go('authView', { mode: 'login', roleHint: role });
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -625,7 +692,7 @@ function routeAuth(role) {
    ──────────────────────────────────────────────────────────── */
 function screenAdminDashboard() {
   root.appendChild(buildTopbar('admin'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   root.appendChild(wrap);
   let confirmCode = null;
@@ -634,7 +701,7 @@ function screenAdminDashboard() {
     const tests = Object.values(db.tests);
     wrap.innerHTML = `
       <div class="page-header">
-        <div><h2 class="page-title">Dasbor</h2></div>
+        <div><h1 class="page-title">Dasbor</h1></div>
         <div class="page-actions">
           <button class="btn btn-secondary" id="btnParticipants">Kelola peserta</button>
           <button class="btn btn-secondary" id="btnSeed">Muat contoh tes</button>
@@ -656,13 +723,13 @@ function screenAdminDashboard() {
                   <td>
                     <div class="font-bold">${esc(t.title)}</div>
                     <div class="text-xs text-tertiary" style="margin-top:2px;">
-                      Skor ${t.showScore ? 'ditampilkan' : 'disembunyikan'} · ${participantsOf(t).length} peserta (${(t.invited||[]).length} diundang)
+                      Skor ${t.showScore ? 'ditampilkan' : 'disembunyikan'} · ${t.results.length} hasil
                     </div>
                   </td>
                   <td><span class="code-tag">${t.code}</span></td>
                   <td class="text-sm text-secondary">${fmtWindow(t)}</td>
                   <td class="text-sm">${t.sections.length}</td>
-                  <td class="text-sm">${t.results.length}</td>
+                  <td class="text-sm">${participantsOf(t).length}</td>
                   <td style="text-align:right;white-space:nowrap;">
                     ${isConf ? `
                       <span class="text-danger text-xs" style="margin-right:var(--sp-2);">
@@ -712,7 +779,7 @@ function screenAdminDashboard() {
    ──────────────────────────────────────────────────────────── */
 function screenAdminParticipants() {
   root.appendChild(buildTopbar('admin'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   root.appendChild(wrap);
   let confirmEmail = null;
@@ -721,10 +788,10 @@ function screenAdminParticipants() {
     const accounts = Object.values(db.users).filter(u => u.role === 'peserta');
     wrap.innerHTML = `
       <div style="margin-bottom:var(--sp-4);">
-        <button class="btn btn-ghost" id="back">← Dasbor</button>
+        <button class="btn btn-ghost" id="back">‹ Dasbor</button>
       </div>
       <div class="page-header">
-        <div><h2 class="page-title">Kelola Peserta</h2></div>
+        <div><h1 class="page-title">Kelola Peserta</h1></div>
       </div>
       <div class="card" style="margin-bottom:var(--sp-5);">
         <h3 style="font-size:var(--text-lg);margin:0 0 var(--sp-1);">Buat akun peserta baru</h3>
@@ -819,12 +886,12 @@ function screenAdminParticipants() {
    ──────────────────────────────────────────────────────────── */
 function screenAdminParticipantProfile() {
   root.appendChild(buildTopbar('admin'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   root.appendChild(wrap);
   const user = db.users[state.email];
   if (!user) {
-    wrap.innerHTML = `<button class="btn btn-ghost" onclick="go('adminParticipants')">← Kembali</button><div class="empty"><p>Akun tidak ditemukan.</p></div>`;
+    wrap.innerHTML = `<button class="btn btn-ghost" onclick="go('adminParticipants')">‹ Kembali</button><div class="empty"><p>Akun tidak ditemukan.</p></div>`;
     return;
   }
   const rows = [];
@@ -837,7 +904,7 @@ function screenAdminParticipantProfile() {
   function redrawProfile() {
   wrap.innerHTML = `
     <div style="margin-bottom:var(--sp-4);">
-      <button class="btn btn-ghost" id="back">← Kelola peserta</button>
+      <button class="btn btn-ghost" id="back">‹ Kelola peserta</button>
     </div>
     <div class="card" style="margin-bottom:var(--sp-4);">
       <h2 style="margin:0 0 var(--sp-1);">${esc(user.name)}</h2>
@@ -916,7 +983,7 @@ function screenAdminParticipantProfile() {
    ──────────────────────────────────────────────────────────── */
 function screenAdminInvite() {
   root.appendChild(buildTopbar('admin'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   root.appendChild(wrap);
   const user = db.users[state.email];
@@ -926,11 +993,11 @@ function screenAdminInvite() {
   function redraw() {
     wrap.innerHTML = `
       <div style="margin-bottom:var(--sp-4);">
-        <button class="btn btn-ghost" id="back">← Kelola peserta</button>
+        <button class="btn btn-ghost" id="back">‹ Kelola peserta</button>
       </div>
       <div class="page-header">
         <div>
-          <h2 class="page-title">Undangan untuk ${esc(user.name)}</h2>
+          <h1 class="page-title">Undangan untuk ${esc(user.name)}</h1>
           <p class="page-meta">${esc(user.email)}</p>
         </div>
       </div>
@@ -1018,7 +1085,7 @@ function seedExample() {
    ──────────────────────────────────────────────────────────── */
 function screenAdminCreateTest() {
   root.appendChild(buildTopbar('admin'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   root.appendChild(wrap);
 
@@ -1290,10 +1357,10 @@ function screenAdminCreateTest() {
     captureMeta();
     wrap.innerHTML = `
       <div style="margin-bottom:var(--sp-4);">
-        <button class="btn btn-ghost" id="backBtn">← Dasbor</button>
+        <button class="btn btn-ghost" id="backBtn">‹ Dasbor</button>
       </div>
       <div class="page-header">
-        <h2 class="page-title">${editCode ? 'Edit tes' : 'Tes baru'}</h2>
+        <h1 class="page-title">${editCode ? 'Edit tes' : 'Tes baru'}</h1>
       </div>
       ${editCode && existing?.results?.length ? `
       <div class="note note-warn" style="margin-bottom:var(--sp-4);">
@@ -1814,7 +1881,7 @@ function screenAdminCreateTest() {
    ──────────────────────────────────────────────────────────── */
 function screenAdminTestCreated() {
   root.appendChild(buildTopbar('admin'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   const t = db.tests[state.code];
   wrap.innerHTML = `
@@ -1822,7 +1889,7 @@ function screenAdminTestCreated() {
       <div class="card" style="text-align:center;padding:var(--sp-7) var(--sp-6);">
         <div class="text-sm text-tertiary" style="margin-bottom:var(--sp-2);">Tes berhasil disimpan</div>
         <h2 class="serif" style="font-size:var(--text-2xl);margin:0 0 var(--sp-5);">${esc(t.title)}</h2>
-        <div style="font-family:'IBM Plex Mono',monospace;font-size:var(--text-4xl);letter-spacing:0.1em;color:var(--action-deep);background:var(--action-soft);display:inline-block;padding:var(--sp-3) var(--sp-5);border-radius:var(--radius-lg);margin-bottom:var(--sp-4);">${t.code}</div>
+        <div class="code-big">${t.code}</div>
         <p class="text-sm text-secondary" style="max-width:360px;margin:0 auto var(--sp-5);">
           Bagikan kode voucher ini kepada peserta. Peserta masuk dengan akun pesertanya, lalu memasukkan kode voucher untuk memulai tes. Tes bisa dikerjakan pada <strong>${fmtWindow(t)}</strong>.
         </p>
@@ -1843,7 +1910,7 @@ function screenAdminTestCreated() {
    ──────────────────────────────────────────────────────────── */
 function screenAdminResults() {
   root.appendChild(buildTopbar('admin'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   root.appendChild(wrap);
   const t = db.tests[state.code];
@@ -1855,11 +1922,11 @@ function screenAdminResults() {
   function redraw() {
     wrap.innerHTML = `
       <div style="margin-bottom:var(--sp-4);">
-        <button class="btn btn-ghost" id="back">← Semua tes</button>
+        <button class="btn btn-ghost" id="back">‹ Semua tes</button>
       </div>
       <div class="page-header">
         <div>
-          <h2 class="page-title">${esc(t.title)}</h2>
+          <h1 class="page-title">${esc(t.title)}</h1>
           <p class="page-meta">
             Kode voucher <span class="code-tag">${t.code}</span> ·
             ${fmtWindow(t)} ·
@@ -1976,7 +2043,7 @@ function screenAdminResults() {
    ──────────────────────────────────────────────────────────── */
 function screenAdminResultDetail() {
   root.appendChild(buildTopbar('admin'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   const t = db.tests[state.code];
   const r = t.results[state.ri];
@@ -1984,7 +2051,7 @@ function screenAdminResultDetail() {
   const cat = iq != null ? iqCategory(iq) : null;
   wrap.innerHTML = `
     <div style="margin-bottom:var(--sp-4);">
-      <button class="btn btn-ghost" id="back">← Kembali ke hasil</button>
+      <button class="btn btn-ghost" id="back">‹ Kembali ke hasil</button>
       <span id="delBox" style="float:right;"><button class="btn btn-danger-outline btn-sm" id="delAsk">Hapus riwayat ini</button></span>
     </div>
     <div class="card" style="margin-bottom:var(--sp-4);">
@@ -2011,13 +2078,13 @@ function screenAdminResultDetail() {
     </div>
 
     <div class="card" style="margin-bottom:var(--sp-4);">
-      <h3 style="font-size:var(--text-base);font-weight:var(--w-bold);margin:0 0 var(--sp-3);">Rekaman kamera (${r.snapshots.length})</h3>
+      <h3 style="font-size:var(--text-base);font-weight:var(--w-bold);margin:0 0 var(--sp-3);">Foto kamera (${r.snapshots.length})</h3>
       ${r.snapshots.length
         ? `<div class="thumb-strip">${r.snapshots.map(s => {
             const src = s.url ? s.url : s.driveId ? Drive.thumbUrl(s.driveId) : s.data;
-            return `<img src="${src}" title="${new Date(s.t).toLocaleTimeString('id-ID')}" alt="Rekaman">`;
+            return `<img src="${src}" title="${new Date(s.t).toLocaleTimeString('id-ID')}" alt="Foto kamera peserta">`;
           }).join('')}</div>`
-        : `<p class="text-sm text-tertiary" style="margin:0;">Tidak ada rekaman kamera.</p>`}
+        : `<p class="text-sm text-tertiary" style="margin:0;">Tidak ada foto kamera.</p>`}
     </div>
 
     <div class="card">
@@ -2086,41 +2153,52 @@ function renderAnswerReview(q, qi, given) {
    ──────────────────────────────────────────────────────────── */
 function screenParticipantEntry() {
   root.appendChild(buildTopbar('peserta'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
-  const invited = Object.values(db.tests).filter(t => (t.invited||[]).some(i => i.email === currentUser.email));
+  const running = findProgress(currentUser.email);
+  const invited = Object.values(db.tests).filter(t => (t.invited||[]).some(i => i.email === currentUser.email) && !running.some(p => p.code === t.code));
   wrap.innerHTML = `
+    <div class="narrow"><h1 class="page-title" style="margin-bottom:var(--sp-5);">Tes saya</h1></div>
+    ${running.map(p => `
+    <div class="card card-accent narrow" style="margin-bottom:var(--sp-4);">
+      <div class="test-row" style="padding:0;">
+        <div>
+          <div class="font-bold">${esc(db.tests[p.code].title)}</div>
+          <div class="text-sm text-secondary">Belum selesai. Waktu tetap berjalan.</div>
+        </div>
+        <button class="btn btn-primary" data-resume="${p.code}">Lanjutkan</button>
+      </div>
+    </div>`).join('')}
     ${invited.length ? `
-    <div class="card narrow" style="margin:var(--sp-5) auto var(--sp-5);">
-      <h2 style="font-size:var(--text-xl);margin:0 0 var(--sp-1);">Tes yang diundangkan untukmu</h2>
-      <p class="text-sm text-secondary" style="margin:0 0 var(--sp-4);">Klik <em>Mulai</em> untuk langsung membukanya tanpa perlu memasukkan kode.</p>
+    <div class="card narrow" style="margin-bottom:var(--sp-4);">
+      <h2 style="font-size:var(--text-xl);margin:0 0 var(--sp-2);">Undangan untuk Anda</h2>
       ${invited.map(t => {
         const done = t.results.some(r => r.email === currentUser.email);
-        return `<div style="display:flex;justify-content:space-between;align-items:center;border:1px solid var(--border);border-radius:var(--radius);padding:var(--sp-3) var(--sp-4);margin-bottom:var(--sp-2);background:var(--surface-raised);">
+        return `<div class="test-row">
           <div>
             <div class="font-bold">${esc(t.title)}</div>
-            <div class="text-xs text-tertiary">${fmtWindow(t)}</div>
+            <div class="text-sm text-secondary">${fmtWindow(t)}</div>
           </div>
           ${done
             ? '<span class="badge badge-teal">Sudah dikerjakan</span>'
             : (() => { const w = windowStatus(t);
                 return w.open
-                  ? `<button class="btn btn-primary btn-sm" data-start="${t.code}">Mulai tes</button>`
+                  ? `<button class="btn btn-primary" data-start="${t.code}">Mulai</button>`
                   : `<span class="badge badge-amber">${w.state === 'before' ? 'Belum dibuka' : 'Sudah ditutup'}</span>`; })()}
         </div>`;
       }).join('')}
     </div>` : ''}
 
-    <div class="card narrow" style="margin:${invited.length ? '0' : 'var(--sp-5)'} auto 0;">
+    <form class="card narrow" id="codeForm" style="margin-top:0;" novalidate>
       <h2 style="font-size:var(--text-xl);margin:0 0 var(--sp-1);">Masukkan kode voucher</h2>
-      <p class="text-sm text-secondary" style="margin:0 0 var(--sp-4);">Masuk sebagai <strong>${esc(currentUser.name)}</strong>. Masukkan kode voucher dari penyelenggara.</p>
+      <p class="text-sm text-secondary" style="margin:0 0 var(--sp-4);">Kode 6 karakter ini diberikan oleh penyelenggara tes.</p>
       <div class="form-group" style="margin-bottom:var(--sp-4);">
         <label class="form-label" for="pcode">Kode voucher</label>
-        <input class="form-field" type="text" id="pcode" style="text-transform:uppercase;" value="${state.prefillCode||''}" placeholder="Contoh: 7XQK2M" autocomplete="off">
+        <input class="form-field code-input" type="text" id="pcode" value="${state.prefillCode||''}" placeholder="7XQK2M" autocomplete="off" autocapitalize="characters" spellcheck="false">
       </div>
-      <div id="err" class="form-error" style="display:none;"></div>
-      <button class="btn btn-primary btn-block" id="goBtn">Lanjutkan</button>
-    </div>
+      <div id="err" class="form-error" role="alert" style="display:none;"></div>
+      <button type="submit" class="btn btn-primary btn-block" id="goBtn">Lanjutkan</button>
+    </form>
   `;
   root.appendChild(wrap);
   wrap.querySelectorAll('[data-start]').forEach(b => b.onclick = () => {
@@ -2128,13 +2206,16 @@ function screenParticipantEntry() {
     if (!windowStatus(t).open) { render(); return; }
     go('participantConsent', { code: t.code, date: localDateStr(Date.now()) });
   });
-  wrap.querySelector('#goBtn').onclick = () => {
+  wrap.querySelectorAll('[data-resume]').forEach(b => b.onclick = () => go('participantResume', { code: b.dataset.resume }));
+  wrap.querySelector('#codeForm').onsubmit = e => {
+    e.preventDefault();
     const code = wrap.querySelector('#pcode').value.trim().toUpperCase();
     const errEl = wrap.querySelector('#err');
     const fail = msg => { errEl.textContent = msg; errEl.style.display = 'block'; };
     if (!code) { fail('Kode voucher wajib diisi.'); return; }
     const t = db.tests[code];
     if (!t) { fail('Kode voucher tidak ditemukan. Periksa kembali kode yang diberikan.'); return; }
+    if (loadProgress(currentUser.email, code)) { go('participantResume', { code }); return; }
     const w = windowStatus(t);
     if (!w.open) { fail(w.msg); return; }
     errEl.style.display = 'none';
@@ -2147,16 +2228,16 @@ function screenParticipantEntry() {
    ──────────────────────────────────────────────────────────── */
 function screenParticipantConsent() {
   root.appendChild(buildTopbar('peserta'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   const t = db.tests[state.code];
   const preview = !!state.preview;
   wrap.innerHTML = `
     ${preview ? previewBar(t) : ''}
     <div class="card narrow" style="margin:var(--sp-5) auto 0;">
-      <h2 style="font-size:var(--text-2xl);margin:0 0 var(--sp-1);">${esc(t.title)}</h2>
+      <h1 style="font-size:var(--text-2xl);margin:0 0 var(--sp-1);">${esc(t.title)}</h1>
       <p class="text-sm text-secondary" style="margin:0 0 var(--sp-4);">Sebelum mulai, bacalah ketentuan pengawasan berikut.</p>
-      <ul style="font-size:var(--text-sm);color:var(--text-secondary);line-height:var(--leading-loose);padding-left:var(--sp-4);margin:0 0 var(--sp-5);">
+      <ul class="rules">
         <li>Tes terdiri dari <strong>${t.sections.length} bagian</strong>${t.sections.some(x => x.kind === 'example') ? ` (termasuk ${t.sections.filter(x => x.kind === 'example').length} bagian contoh soal yang tidak dinilai)` : ''}, ${t.showTimer === false ? 'masing-masing dengan batas waktu tersendiri (sisa waktu tidak ditampilkan).' : t.sections.some(x => x.untimed) ? 'sebagian dengan batas waktu sendiri.' : 'masing-masing dengan batas waktu sendiri.'}</li>
         <li>Kamera mengambil gambar setiap <strong>${fmtSnapInterval(t)}</strong> selama tes berlangsung.</li>
         <li>Jangan berpindah tab atau aplikasi lain. Setiap perpindahan terdeteksi sebagai pelanggaran. ${maxViolationsOf(t) > 0 ? `Pada pelanggaran ke-${maxViolationsOf(t)}, <strong>tes ditutup otomatis</strong> dan jawaban yang sudah ada tersimpan.` : 'Pelanggaran dicatat dan dilihat oleh penyelenggara.'}</li>
@@ -2164,9 +2245,9 @@ function screenParticipantConsent() {
         <li>${t.showScore ? 'Skor akhir ditampilkan setelah tes selesai.' : 'Skor tidak ditampilkan ke peserta — hasil akan diinformasikan oleh penyelenggara.'}</li>
       </ul>
       <div id="camStatus" class="note note-warn" style="margin-bottom:var(--sp-4);">
-        Klik tombol di bawah untuk memberi izin akses kamera dan memulai tes.
+        Kamera dipakai untuk mengambil foto berkala selama tes. Browser akan meminta izin setelah Anda menekan tombol di bawah.
       </div>
-      <button class="btn btn-primary btn-block" id="startBtn">Izinkan kamera & mulai tes</button>
+      <button class="btn btn-primary btn-block" id="startBtn">Lanjut</button>
     </div>
   `;
   root.appendChild(wrap);
@@ -2185,10 +2266,114 @@ function screenParticipantConsent() {
       const stream = await navigator.mediaDevices.getUserMedia({ video: true });
       go('participantTest', { code: state.code, date: state.date, __stream: stream });
     } catch (e) {
-      statusEl.textContent = 'Akses kamera ditolak atau tidak tersedia. Tes tetap bisa dimulai tanpa rekaman kamera — ini akan tercatat pada hasil.';
+      statusEl.textContent = 'Akses kamera ditolak atau tidak tersedia. Tes tetap bisa dimulai tanpa foto kamera, dan hal ini tercatat pada hasil.';
       statusEl.className = 'note note-danger';
       wrap.querySelector('#startBtn').textContent = 'Mulai tanpa kamera';
       wrap.querySelector('#startBtn').onclick = () => go('participantTest', { code: state.code, date: state.date, __stream: null });
+    }
+  };
+}
+
+/* ────────────────────────────────────────────────────────────
+   PARTICIPANT — PROGRES TERSIMPAN
+   Jawaban disimpan di perangkat ini supaya tes bisa dilanjutkan setelah
+   halaman dimuat ulang atau tertutup. Waktu tetap berjalan selama itu.
+   ──────────────────────────────────────────────────────────── */
+const PROG_KEY = 'ruangtes_progress|', PROG_SNAP_KEY = 'ruangtes_progsnap|';
+const PROG_MAX_AGE = 24 * 3600 * 1000;
+const RELOAD_GRACE_SEC = 10;   /* pergi lebih lama dari ini dicatat sebagai pelanggaran */
+
+function saveProgress() {
+  const c = examCtx;
+  if (!c || c.preview) return;
+  const { code, email, name, date, secIndex, qIndex, answers, remaining, intro, violations } = c;
+  try {
+    localStorage.setItem(`${PROG_KEY}${email}|${code}`, JSON.stringify({
+      code, email, name, date, secIndex, qIndex, answers, remaining, intro, violations,
+      hiddenCounted: document.hidden, savedAt: Date.now(),
+    }));
+  } catch (e) { console.error('Gagal menyimpan progres:', e); }
+}
+function saveProgressSnaps() {
+  const c = examCtx;
+  if (!c || c.preview) return;
+  try { localStorage.setItem(`${PROG_SNAP_KEY}${c.email}|${c.code}`, JSON.stringify(c.snapshots)); }
+  catch (e) { /* penyimpanan penuh: foto tetap ada di memori */ }
+}
+function clearProgress(email, code) {
+  try {
+    localStorage.removeItem(`${PROG_KEY}${email}|${code}`);
+    localStorage.removeItem(`${PROG_SNAP_KEY}${email}|${code}`);
+  } catch (e) { /* */ }
+}
+function loadProgress(email, code) {
+  try {
+    const p = JSON.parse(localStorage.getItem(`${PROG_KEY}${email}|${code}`));
+    if (!p) return null;
+    const t = db.tests[code];
+    /* Susunan soal yang berubah membuat jawaban lama tidak cocok lagi. */
+    const fits = t && p.answers.length === t.sections.length
+      && t.sections.every((sec, i) => sec.questions.length === p.answers[i].length);
+    if (!fits || Date.now() - p.savedAt > PROG_MAX_AGE) { if (t) clearProgress(email, code); return null; }
+    return p;
+  } catch (e) { return null; }
+}
+function findProgress(email) {
+  const head = `${PROG_KEY}${email}|`;
+  try {
+    return Object.keys(localStorage).filter(k => k.startsWith(head))
+      .map(k => loadProgress(email, k.slice(head.length))).filter(Boolean);
+  } catch (e) { return []; }
+}
+
+/* Saat halaman dimuat ulang, browser juga mengirim visibilitychange; itu bukan pindah tab. */
+let pageLeaving = false;
+window.addEventListener('pagehide', () => { pageLeaving = true; saveProgress(); });
+window.addEventListener('pageshow', () => { pageLeaving = false; });
+
+/* Tinggalkan layar tes tanpa menyelesaikannya (tombol Back browser). Progres tetap tersimpan. */
+function leaveExam() {
+  saveProgress();
+  clearInterval(examTimer); clearInterval(snapTimer);
+  document.removeEventListener('visibilitychange', window.__ruangtesVis || (() => {}));
+  examCtx?.stream?.getTracks().forEach(tr => tr.stop());
+  closeDialogs();
+  examCtx = null;
+}
+
+function screenParticipantResume() {
+  const t = db.tests[state.code];
+  const p = loadProgress(currentUser.email, state.code);
+  if (!p) { go('participantEntry'); return; }
+  const awaySec = (Date.now() - p.savedAt) / 1000;
+  root.appendChild(buildTopbar('peserta'));
+  const wrap = document.createElement('main');
+  wrap.className = 'screen shell';
+  wrap.innerHTML = `
+    <div class="card narrow" style="text-align:center;">
+      <h1 style="font-size:var(--text-2xl);margin:var(--sp-3) 0 var(--sp-2);">Lanjutkan tes Anda</h1>
+      <p class="text-secondary" style="margin:0 0 var(--sp-5);">${esc(t.title)}, bagian ${p.secIndex + 1} dari ${t.sections.length}. Jawaban Anda tersimpan${p.remaining == null || p.intro || t.showTimer === false ? '.' : ', tetapi waktu tetap berjalan.'}</p>
+      <div id="camStatus" class="note note-danger" role="alert" style="margin-bottom:var(--sp-4);" hidden></div>
+      <button class="btn btn-primary btn-block" id="resumeBtn">Lanjutkan tes</button>
+    </div>`;
+  root.appendChild(wrap);
+  const btn = wrap.querySelector('#resumeBtn');
+  const start = stream => {
+    const cur = loadProgress(currentUser.email, state.code) || p;
+    if (cur.remaining != null && !cur.intro) cur.remaining = Math.max(0, cur.remaining - Math.ceil((Date.now() - cur.savedAt) / 1000));
+    if (awaySec > RELOAD_GRACE_SEC && !cur.hiddenCounted) cur.violations++;
+    try { cur.snapshots = JSON.parse(localStorage.getItem(`${PROG_SNAP_KEY}${cur.email}|${cur.code}`)) || []; } catch (e) { cur.snapshots = []; }
+    go('participantTest', { code: cur.code, date: cur.date, resume: cur, __stream: stream });
+  };
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try { start(await navigator.mediaDevices.getUserMedia({ video: true })); }
+    catch (e) {
+      const st = wrap.querySelector('#camStatus');
+      st.textContent = 'Kamera ditolak atau tidak tersedia. Tes bisa dilanjutkan tanpa foto kamera, dan hal ini tercatat pada hasil.';
+      st.hidden = false;
+      btn.disabled = false; btn.textContent = 'Lanjutkan tanpa kamera';
+      btn.onclick = () => start(null);
     }
   };
 }
@@ -2212,7 +2397,7 @@ try { const z = parseFloat(localStorage.getItem(ZOOM_KEY)); if (z >= ZOOM_MIN &&
 
 function removeZoomControls() { document.querySelector('.zoom-ctl')?.remove(); }
 
-function mountZoomControls(target) {
+function mountZoomControls(target, host) {
   removeZoomControls();
   const apply = z => {
     examZoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(z * 10) / 10));
@@ -2233,7 +2418,7 @@ function mountZoomControls(target) {
   ctl.querySelector('[data-zoom="out"]').onclick = () => apply(examZoom - ZOOM_STEP);
   ctl.querySelector('[data-zoom="in"]').onclick  = () => apply(examZoom + ZOOM_STEP);
   ctl.querySelector('[data-zoom-val]').onclick   = () => apply(1);
-  document.body.appendChild(ctl);
+  host.appendChild(ctl);
   apply(examZoom);
 }
 
@@ -2246,15 +2431,47 @@ function screenParticipantTest() {
     qIndex: 0, remaining: t.sections[0].untimed ? null : t.sections[0].durationSec,
     intro: !!t.sections[0].description,
     violations: 0, autoClosed: false, snapshots: [],
-    stream: state.__stream || null,
+    stream: state.__stream || null, preview,
   };
-  if (!preview && ctx !== examCtx) recordEntry(t);
+  if (!preview && ctx !== examCtx) {
+    if (state.resume) Object.assign(ctx, state.resume, { stream: state.__stream || null });
+    else recordEntry(t);
+  }
   examCtx = ctx;
 
-  const wrap = document.createElement('div');
+  /* Bar dan kontrol berada di luar area soal, jadi tidak menutupi jawaban dan tidak ikut diperbesar. */
+  const camNote = preview ? '' : ctx.stream ? `Kamera aktif, foto setiap ${fmtSnapInterval(t)}` : 'Tanpa kamera';
+  const bar = document.createElement('header');
+  bar.className = 'exam-bar';
+  bar.innerHTML = `<div class="exam-bar__in">
+    ${ctx.stream ? '<div class="cam-live"><video autoplay muted playsinline aria-label="Pratinjau kamera Anda"></video></div>' : ''}
+    <div class="exam-meta"></div>
+    <div class="exam-timer" id="timerDisp" hidden></div>
+  </div>`;
+  const tools = document.createElement('div');
+  tools.className = 'exam-tools';
+  tools.innerHTML = `<span id="camlbl" role="status">${camNote}</span>`;
+  root.append(bar, tools);
+  if (ctx.stream) bar.querySelector('video').srcObject = ctx.stream;
+
+  function updateBar() {
+    const sec = curSec(), all = sec.displayMode === 'all';
+    bar.querySelector('.exam-meta').innerHTML = `<b>${esc(t.title)}</b>` + (ctx.intro
+      ? `Bagian ${ctx.secIndex + 1} dari ${t.sections.length}`
+      : `${esc(sec.name)} · ${all ? `${sec.questions.length} soal` : `Soal ${ctx.qIndex + 1} dari ${sec.questions.length}`}`);
+    updateTimer();
+  }
+  function updateTimer() {
+    const el = bar.querySelector('#timerDisp');
+    el.hidden = ctx.intro || (t.showTimer === false && !preview);
+    el.textContent = timerText() + (t.showTimer === false ? ' (tersembunyi)' : '');
+    el.className = `exam-timer${ctx.remaining == null || t.showTimer === false ? ' exam-timer--text' : ''}${ctx.remaining != null && ctx.remaining <= 30 ? ' exam-timer--low' : ''}`;
+  }
+
+  const wrap = document.createElement('main');
   wrap.className = 'screen exam-shell';
   root.appendChild(wrap);
-  mountZoomControls(wrap);
+  mountZoomControls(wrap, tools);
   drawExam();
 
   function curSec() { return t.sections[ctx.secIndex]; }
@@ -2272,9 +2489,11 @@ function screenParticipantTest() {
     const sec = t.sections[i];
     ctx.remaining = sec.untimed ? null : sec.durationSec;
     ctx.intro = !!sec.description;
+    closeDialogs();
+    saveProgress();
   }
 
-  function timerText() { return ctx.remaining == null ? 'Tanpa batas waktu' : fmtClock(ctx.remaining); }
+  function timerText() { return ctx.remaining == null ? 'Tanpa batas waktu' : fmtClock(ctx.remaining).replace(/^00:(?=\d\d:)/, ''); }
 
   /* Umpan balik untuk section contoh soal */
   function exampleFeedback(q, given) {
@@ -2301,34 +2520,19 @@ function screenParticipantTest() {
     const sec = curSec();
     wrap.innerHTML = `
       ${preview ? previewBar(t, ctx.secIndex) : ''}
-      <div class="exam-header">
-        <div class="exam-meta"><b>${esc(t.title)}</b>Bagian ${ctx.secIndex + 1} dari ${t.sections.length}</div>
-      </div>
       ${ctx.violations > 0
         ? `<div class="violation-banner">Peringatan ${ctx.violations}${maxViolationsOf(t) > 0 ? `/${maxViolationsOf(t)}` : ''} — jangan berpindah tab atau aplikasi lain.</div>`
         : ''}
       <div class="q-card">
         <div class="q-num">${sec.kind === 'example' ? 'Contoh soal · tidak dinilai' : `Bagian ${ctx.secIndex + 1}`}</div>
         <h2 style="font-size:var(--text-2xl);margin:0 0 var(--sp-3);">${esc(sec.name)}</h2>
-        <p class="q-text" style="white-space:pre-wrap;">${esc(sec.description)}</p>
+        <p class="q-text q-text--long" style="white-space:pre-wrap;">${esc(sec.description)}</p>
         <p class="text-sm text-secondary">${sec.questions.length} soal${t.showTimer === false ? '' : ` · ${sec.untimed ? 'tanpa batas waktu' : `waktu ${fmtClock(sec.durationSec)} (mulai berjalan setelah Anda menekan Mulai)`}`}</p>
         <div class="nav-row"><span></span><button class="btn btn-primary" id="startSec">Mulai</button></div>
       </div>`;
-    wrap.querySelector('#startSec').onclick = () => { ctx.intro = false; drawExam(); };
+    wrap.querySelector('#startSec').onclick = () => { ctx.intro = false; saveProgress(); drawExam(); };
     wirePreview();
-    attachCam();
-  }
-
-  function attachCam() {
-    if (!ctx.stream) return;
-    let cam = document.querySelector('.cam-corner');
-    if (!cam) {
-      cam = document.createElement('div');
-      cam.className = 'cam-corner';
-      cam.innerHTML = `<video autoplay muted playsinline></video><div class="cam-lbl" id="camlbl">merekam</div>`;
-      document.body.appendChild(cam);
-      cam.querySelector('video').srcObject = ctx.stream;
-    }
+    updateBar();
   }
 
   function answerBody(sec, q, qi) {
@@ -2356,7 +2560,7 @@ function screenParticipantTest() {
     if (q.type === 'scale') {
       return `
         <div class="scale-row">
-          ${[1,2,3,4,5].map(v => `<button type="button" class="scale-btn${given===v?' scale-btn--selected':''}" data-scale="${v}">${v}</button>`).join('')}
+          ${[1,2,3,4,5].map(v => `<button type="button" class="scale-btn${given===v?' scale-btn--selected':''}" data-scale="${v}" aria-pressed="${given===v}">${v}</button>`).join('')}
         </div>
         <div class="scale-labels"><span>${esc(q.minLabel||'')}</span><span>${esc(q.maxLabel||'')}</span></div>`;
     }
@@ -2383,7 +2587,7 @@ function screenParticipantTest() {
   }
 
   function nextLabel(sec) {
-    return ctx.secIndex < t.sections.length - 1 ? 'Lanjut ke bagian berikutnya →' : 'Selesaikan tes';
+    return ctx.secIndex < t.sections.length - 1 ? 'Bagian berikutnya' : 'Selesaikan tes';
   }
 
   function drawExam(keepScroll) {
@@ -2396,7 +2600,7 @@ function screenParticipantTest() {
       const done = sec.questions.filter((q, i) => isAnswered(q, ctx.answers[ctx.secIndex][i])).length;
       cards = sec.questions.map((q, qi) => `
         <div class="q-card" data-qcard="${qi}" style="margin-bottom:var(--sp-4);">
-          ${questionBody(sec, q, qi, `${esc(sec.name)} · Soal ${qi + 1} / ${sec.questions.length}`)}
+          ${questionBody(sec, q, qi, `Soal ${qi + 1} dari ${sec.questions.length}`)}
         </div>`).join('') + `
         <div class="q-card">
           <p class="text-sm text-secondary" id="doneCount" style="margin:0 0 var(--sp-3);">Terjawab ${done} dari ${sec.questions.length} soal.</p>
@@ -2406,29 +2610,18 @@ function screenParticipantTest() {
       const q = sec.questions[ctx.qIndex];
       cards = `
       <div class="q-card" data-qcard="${ctx.qIndex}">
-        ${questionBody(sec, q, ctx.qIndex, `${esc(sec.name)} · Soal ${ctx.qIndex + 1} / ${sec.questions.length}`)}
-        <div class="progress-track">
-          ${sec.questions.map((_,i) => `<div class="prog-dot${i < ctx.qIndex ? ' prog-dot--done' : i === ctx.qIndex ? ' prog-dot--now' : ''}"></div>`).join('')}
-        </div>
+        ${questionBody(sec, q, ctx.qIndex, `Soal ${ctx.qIndex + 1} dari ${sec.questions.length}`)}
+        <div class="progress-line" aria-hidden="true"><span style="width:${(ctx.qIndex + 1) / sec.questions.length * 100}%"></span></div>
         <div class="nav-row">
-          <button class="btn btn-secondary" id="prevQ" ${ctx.qIndex === 0 ? 'disabled' : ''}>← Sebelumnya</button>
+          <button class="btn btn-secondary" id="prevQ" ${ctx.qIndex === 0 ? 'disabled' : ''}>Sebelumnya</button>
           <button class="btn btn-primary"   id="nextQ">
-            ${ctx.qIndex < sec.questions.length - 1 ? 'Selanjutnya →' : nextLabel(sec)}
+            ${ctx.qIndex < sec.questions.length - 1 ? 'Selanjutnya' : nextLabel(sec)}
           </button>
         </div>
       </div>`;
     }
     wrap.innerHTML = `
       ${preview ? previewBar(t, ctx.secIndex) : ''}
-      <div class="exam-header">
-        <div class="exam-meta">
-          <b>${esc(t.title)}</b>
-          ${esc(sec.name)} · ${all ? `${sec.questions.length} soal` : `Soal ${ctx.qIndex + 1} dari ${sec.questions.length}`}
-        </div>
-        ${t.showTimer === false && !preview ? '' : `<div class="exam-timer${ctx.remaining != null && ctx.remaining <= 30 ? ' exam-timer--low' : ''}" id="timerDisp">
-          ${timerText()}${t.showTimer === false ? ' (disembunyikan dari peserta)' : ''}
-        </div>`}
-      </div>
       ${ctx.violations > 0
         ? `<div class="violation-banner">Peringatan ${ctx.violations}${maxViolationsOf(t) > 0 ? `/${maxViolationsOf(t)}` : ''} — jangan berpindah tab atau aplikasi lain.</div>`
         : ''}
@@ -2441,11 +2634,12 @@ function screenParticipantTest() {
     /* Perbarui kartu soal di tempat (tanpa menggambar ulang) agar posisi gulir dan gambar tidak berubah.
        Jawaban sudah dicatat di ctx.answers sebelum tampilan disesuaikan. */
     function syncCard(card) {
+      saveProgress();
       const qi = +card.dataset.qcard, q = sec.questions[qi], given = answers[qi];
       const mark = (sel, key, on) => card.querySelectorAll(sel).forEach(el => {
         const isOn = on(+el.dataset[key]);
         el.classList.toggle(key === 'scale' ? 'scale-btn--selected' : 'ans-opt--selected', isOn);
-        const inp = el.querySelector('input'); if (inp) inp.checked = isOn;
+        const inp = el.querySelector('input'); if (inp) inp.checked = isOn; else el.setAttribute('aria-pressed', isOn);
       });
       if (q.type === 'single' || q.type === 'truefalse') mark('[data-single]', 'single', v => v === given);
       else if (q.type === 'multi') mark('[data-multi]', 'multi', v => (given || []).includes(v));
@@ -2457,17 +2651,15 @@ function screenParticipantTest() {
     }
 
     wrap.querySelectorAll('[data-single]').forEach(el =>
-      el.addEventListener('click', e => {
-        e.preventDefault();                          /* cegah klik ganda label→input */
+      el.querySelector('input').addEventListener('change', () => {
         answers[qiOf(el)] = +el.dataset.single;
         syncCard(el.closest('[data-qcard]'));
       }));
     wrap.querySelectorAll('[data-multi]').forEach(el =>
-      el.addEventListener('click', e => {
-        e.preventDefault();
+      el.querySelector('input').addEventListener('change', e => {
         const qi = qiOf(el), oi = +el.dataset.multi;
         const set = new Set(answers[qi] || []);
-        set.has(oi) ? set.delete(oi) : set.add(oi);
+        e.target.checked ? set.add(oi) : set.delete(oi);
         answers[qi] = Array.from(set).sort((a, b) => a - b);
         syncCard(el.closest('[data-qcard]'));
       }));
@@ -2479,26 +2671,51 @@ function screenParticipantTest() {
     wrap.querySelectorAll('[data-essay]').forEach(el =>
       el.oninput = () => {
         answers[qiOf(el)] = el.value;
+        saveProgress();
         const dc = wrap.querySelector('#doneCount');
         if (dc) dc.textContent = `Terjawab ${sec.questions.filter((q, i) => isAnswered(q, answers[i])).length} dari ${sec.questions.length} soal.`;
       });
 
     wirePreview();
     const prev = wrap.querySelector('#prevQ');
-    if (prev) prev.onclick = () => { ctx.qIndex = Math.max(0, ctx.qIndex - 1); drawExam(); };
-    wrap.querySelector('#nextQ').onclick = () => advance();
+    if (prev) prev.onclick = () => { ctx.qIndex = Math.max(0, ctx.qIndex - 1); saveProgress(); drawExam(); };
+    wrap.querySelector('#nextQ').onclick = () => requestAdvance();
     if (!y) window.scrollTo(0, 0);
     if (y) {
       window.scrollTo(0, y);
       wrap.querySelectorAll('img').forEach(im => { if (!im.complete) im.addEventListener('load', () => window.scrollTo(0, y), { once: true }); });
     }
 
-    attachCam();
+    updateBar();
+  }
+
+  /* Konfirmasi sebelum langkah yang tidak bisa dibatalkan: menutup bagian atau menyelesaikan tes. */
+  async function requestAdvance() {
+    const sec = curSec();
+    if (sec.displayMode !== 'all' && ctx.qIndex < sec.questions.length - 1) { advance(); return; }
+    const last = ctx.secIndex === t.sections.length - 1;
+    const given = ctx.answers[ctx.secIndex];
+    const empty = sec.kind === 'example' ? [] : sec.questions.map((q, i) => i).filter(i => !isAnswered(sec.questions[i], given[i]));
+    if (last || empty.length) {
+      const ok = await askConfirm({
+        title: empty.length ? `${empty.length} soal belum dijawab` : 'Selesaikan tes?',
+        body: last ? 'Jawaban tidak bisa diubah setelah tes diselesaikan.' : 'Bagian ini tidak bisa dibuka lagi setelah Anda lanjut.',
+        ok: last ? 'Selesaikan' : 'Lanjut', cancel: empty.length ? 'Periksa lagi' : 'Batal', preferCancel: empty.length > 0,
+      });
+      if (examCtx !== ctx || curSec() !== sec) return;   /* waktu habis saat dialog terbuka */
+      if (!ok) {
+        if (!empty.length) return;
+        if (sec.displayMode === 'all') wrap.querySelector(`[data-qcard="${empty[0]}"]`)?.scrollIntoView({ block: 'center' });
+        else { ctx.qIndex = empty[0]; saveProgress(); drawExam(); }
+        return;
+      }
+    }
+    advance();
   }
 
   function advance() {
     const sec = curSec();
-    if (sec.displayMode !== 'all' && ctx.qIndex < sec.questions.length - 1) { ctx.qIndex++; drawExam(); return; }
+    if (sec.displayMode !== 'all' && ctx.qIndex < sec.questions.length - 1) { ctx.qIndex++; saveProgress(); drawExam(); return; }
     if (ctx.secIndex < t.sections.length - 1) {
       enterSection(ctx.secIndex + 1);
       drawExam();
@@ -2510,11 +2727,8 @@ function screenParticipantTest() {
   function tick() {
     if (ctx.intro || ctx.remaining == null) return;
     ctx.remaining--;
-    const disp = document.getElementById('timerDisp');
-    if (disp) {
-      disp.textContent = timerText() + (t.showTimer === false ? ' (disembunyikan dari peserta)' : '');
-      disp.className = `exam-timer${ctx.remaining <= 30 ? ' exam-timer--low' : ''}`;
-    }
+    updateTimer();
+    if (ctx.remaining % 5 === 0) saveProgress();
     if (preview && ctx.remaining <= 0) { ctx.remaining = 0; return; }
     if (ctx.remaining <= 0) {
       if (ctx.secIndex < t.sections.length - 1) {
@@ -2535,7 +2749,7 @@ function screenParticipantTest() {
     const ms = Math.max(1, rawSec) * 1000;
     snapTimer = setInterval(() => {
       try {
-        const video = document.querySelector('.cam-corner video');
+        const video = document.querySelector('.cam-live video');
         if (!video) return;
         const canvas = document.createElement('canvas');
         canvas.width  = video.videoWidth  || 160;
@@ -2543,15 +2757,17 @@ function screenParticipantTest() {
         canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
         ctx.snapshots.push({ t: Date.now(), data: canvas.toDataURL('image/jpeg', 0.5) });
         const lbl = document.getElementById('camlbl');
-        if (lbl) { lbl.textContent = 'foto tersimpan'; setTimeout(() => { if (lbl) lbl.textContent = 'merekam'; }, 1200); }
+        if (lbl) { lbl.textContent = 'Foto tersimpan'; setTimeout(() => { lbl.textContent = camNote; }, 1200); }
+        saveProgressSnaps();
       } catch (e) { /* ignore */ }
     }, ms);
   }
 
   /* Tab-switch detection */
   function onVisChange() {
-    if (document.hidden) {
+    if (document.hidden && !pageLeaving) {
       ctx.violations++;
+      saveProgress();
       const max = maxViolationsOf(t);
       max > 0 && ctx.violations >= max ? finishExam(true) : drawExam(true);
     }
@@ -2565,8 +2781,7 @@ function screenParticipantTest() {
     clearInterval(snapTimer);
     document.removeEventListener('visibilitychange', window.__ruangtesVis);
     ctx.stream?.getTracks().forEach(tr => tr.stop());
-    document.querySelector('.cam-corner')?.remove();
-    removeZoomControls();
+    closeDialogs();
 
     let score = 0, max = 0;
     t.sections.forEach((sec, si) => sec.questions.forEach((q, qi) => {
@@ -2595,23 +2810,25 @@ function screenParticipantTest() {
       });
       return;
     }
-    const ri = t.results.length;
+    clearProgress(ctx.email, ctx.code);
+    const cur = db.tests[t.code] || t;      /* sinkronisasi bisa mengganti objek tes selama pengerjaan */
+    const ri = cur.results.length;
     const result = {
       name: ctx.name, email: ctx.email, date: ctx.date,
       submittedAt: Date.now(), score, maxScore: max,
       violations: ctx.violations, autoClosed, maxViolations: maxViolationsOf(t),
       answers: ctx.answers, snapshots: ctx.snapshots,
     };
-    t.results.push(result);
+    cur.results.push(result);
     saveDB();
     if (window.Cloud?.state.configured && ctx.snapshots.length) {
       Cloud.uploadSnapshots(t.code, ri, ctx.snapshots).then(uploaded => {
-        const cur = t.results[ri];
-        if (cur) { cur.snapshots = uploaded; saveDB(); }
+        const res = (db.tests[t.code] || cur).results.find(x => x.submittedAt === result.submittedAt && x.email === result.email);
+        if (res) { res.snapshots = uploaded; saveDB(); }
       });
     } else if (window.Drive?.state?.connected && ctx.snapshots.length) {
       Drive.uploadSnapshots(t.code, ri, ctx.snapshots).then(uploaded => {
-        t.results[ri].snapshots = uploaded;
+        cur.results[ri].snapshots = uploaded;
         saveDB();
       });
     }
@@ -2622,6 +2839,9 @@ function screenParticipantTest() {
     });
   }
 
+  saveProgress();
+  if (state.resume && maxViolationsOf(t) > 0 && ctx.violations >= maxViolationsOf(t)) { finishExam(true); return; }
+
   window.__ruangtesFinish = () => { clearInterval(examTimer); clearInterval(snapTimer); };
 }
 
@@ -2630,7 +2850,7 @@ function screenParticipantTest() {
    ──────────────────────────────────────────────────────────── */
 function screenParticipantDone() {
   root.appendChild(buildTopbar('peserta'));
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('main');
   wrap.className = 'screen shell';
   const r   = state.result;
   const iq  = state.useIqNorm ? computeIQ({ useIqNorm: true, iqNormTable: state.iqNormTable }, r.score) : null;
@@ -2640,7 +2860,7 @@ function screenParticipantDone() {
     ${preview ? previewBar({ sections: [] }) : ''}
     <div class="card narrow" style="margin:var(--sp-7) auto;text-align:center;padding:var(--sp-7) var(--sp-6);">
       <div class="text-sm text-tertiary" style="margin-bottom:var(--sp-2);">${esc(state.title)}</div>
-      <h2 style="font-size:var(--text-2xl);margin:0 0 var(--sp-5);">Tes selesai</h2>
+      <h1 style="font-size:var(--text-2xl);margin:0 0 var(--sp-5);">Tes selesai</h1>
       ${state.showScore
         ? (iq != null
             ? `<div class="result-score" style="margin-bottom:var(--sp-2);">${iq}</div>
@@ -2656,7 +2876,7 @@ function screenParticipantDone() {
         : r.violations > 0
           ? `<div class="note note-warn" style="text-align:left;margin-bottom:var(--sp-4);">Terdeteksi ${r.violations} kali berpindah tab selama pengerjaan.</div>`
           : ''}
-      <p class="text-sm text-tertiary" style="margin:0 0 var(--sp-5);">${preview ? 'Ini hanya pratinjau — tidak ada hasil yang disimpan.' : 'Jawaban dan rekaman kamera sudah tersimpan dan dapat ditinjau oleh admin.'}</p>
+      <p class="text-sm text-tertiary" style="margin:0 0 var(--sp-5);">${preview ? 'Ini hanya pratinjau — tidak ada hasil yang disimpan.' : `Jawaban${r.snapshots?.length ? ' dan foto kamera' : ''} sudah tersimpan dan dapat ditinjau oleh penyelenggara.`}</p>
       <button class="btn btn-secondary" id="homeBtn">${preview ? 'Kembali ke hasil tes' : 'Kembali ke beranda'}</button>
     </div>
   `;
@@ -2681,16 +2901,23 @@ const SCREENS = {
   adminInvite:            screenAdminInvite,
   participantEntry:       screenParticipantEntry,
   participantConsent:     screenParticipantConsent,
+  participantResume:      screenParticipantResume,
   participantTest:        screenParticipantTest,
   participantDone:        screenParticipantDone,
 };
 
 applyTheme();
+/* Setelah dimuat ulang, kembali ke tempat yang masuk akal: tes berjalan, daftar tes, atau dasbor. */
+if (currentUser?.role === 'admin' && isAdminPath()) state = { screen: 'adminDashboard' };
+else if (currentUser?.role === 'peserta' && !isAdminPath()) {
+  const running = findProgress(currentUser.email)[0];
+  state = running ? { screen: 'participantResume', code: running.code } : { screen: 'participantEntry' };
+}
 render();
 
 /* Tombol Back/Forward browser mengikuti alamat: /admin atau halaman peserta */
 window.addEventListener('popstate', () => {
-  clearInterval(examTimer); clearInterval(snapTimer); removeZoomControls();
+  if (examCtx) leaveExam();
   if (isAdminPath()) state = currentUser?.role === 'admin' ? { screen: 'adminDashboard' } : { screen: 'authView', mode: 'login', roleHint: 'admin' };
   else state = currentUser?.role === 'peserta' ? { screen: 'participantEntry' } : { screen: 'home' };
   render();
