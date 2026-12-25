@@ -19,6 +19,9 @@ async function refreshAdmin() {
   db = next;
   return changed;
 }
+function demoNote() {
+  return Cloud.demo ? '<div class="note note-warn" style="margin-bottom:var(--sp-4);">Mode demo: siapa pun bisa membuka halaman ini. Jangan masukkan nama, email, atau soal asli. Isinya dikembalikan ke awal setiap malam.</div>' : '';
+}
 const LIST_SCREENS = ['adminDashboard', 'adminResults', 'adminParticipants'];
 
 let toastTimer = null;
@@ -113,6 +116,9 @@ function fmtClock(sec) {
   return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
 }
 
+/* Gambar soal hanya boleh berupa data gambar, bukan alamat luar atau potongan HTML. */
+function safeImg(src) { return /^data:image\/(png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(src) ? src : ''; }
+
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -190,7 +196,7 @@ function optLabel(op, oi) {
   if (typeof op === 'string') return `<span>${esc(op)}</span>`;
   const hasText = !!op?.text?.trim();
   let html = '';
-  if (op?.image) html += `<img src="${op.image}" class="ans-opt-img" alt="Pilihan ${optLetter(oi)}">`;
+  if (op?.image) html += `<img src="${safeImg(op.image)}" class="ans-opt-img" alt="Pilihan ${optLetter(oi)}">`;
   if (hasText) html += `<span>${esc(op.text)}</span>`;
   else if (oi != null) html += `<span class="opt-letter">${optLetter(oi)}</span>`;
   else if (!op?.image) html += `<span class="text-tertiary">(pilihan kosong)</span>`;
@@ -209,7 +215,7 @@ function optText(op, oi) {
 
 function optThumb(op) {
   if (op && typeof op === 'object' && op.image) {
-    return `<img src="${op.image}" style="max-width:90px;max-height:60px;object-fit:contain;border-radius:4px;border:1px solid var(--border);display:block;margin-top:4px;">`;
+    return `<img src="${safeImg(op.image)}" style="max-width:90px;max-height:60px;object-fit:contain;border-radius:4px;border:1px solid var(--border);display:block;margin-top:4px;">`;
   }
   return '';
 }
@@ -385,7 +391,7 @@ function buildTopbar(activeKey) {
             </button>
             <div class="menu" id="acctMenu" hidden>
               <div class="menu__who"><b>${esc(currentUser.name)}</b><span>${admin ? 'Admin' : 'Peserta'} · ${esc(currentUser.email)}</span></div>
-              <button type="button" data-r="password">Ganti kata sandi</button>
+              ${Cloud.demo ? '' : '<button type="button" data-r="password">Ganti kata sandi</button>'}
               <button type="button" class="is-danger" data-r="logout">Keluar</button>
             </div>
           </div>` : activeKey === 'auth' ? '' : `
@@ -548,13 +554,24 @@ function screenAuth(forceMode, roleHint) {
             <div id="err" class="form-error" role="alert" style="display:none;"></div>
             <button type="submit" class="btn btn-primary btn-block" id="submit">Masuk</button>
             </form>
-            ${isAdminPage ? '' : `
+            ${Cloud.demo ? `
+            <hr class="divider">
+            <p class="text-sm text-secondary" style="text-align:center;margin:0 0 var(--sp-3);">Situs ini masih demo. ${isAdminPage
+              ? 'Akun admin contoh terbuka untuk umum, jadi jangan masukkan data asli.' : 'Coba dengan akun contoh, tanpa perlu mendaftar.'}</p>
+            <button type="button" class="btn btn-secondary btn-block" id="demoLogin">Masuk sebagai ${isAdminPage ? 'admin' : 'peserta'} contoh</button>`
+            : isAdminPage ? '' : `
             <p class="text-sm text-secondary" style="text-align:center;margin-top:var(--sp-4);">
               Belum punya akun? <button class="link-btn" id="toReg">Daftar</button>
             </p>`}
           </div>
         </div>`;
       wirePw();
+      wrap.querySelector('#demoLogin')?.addEventListener('click', () => {
+        const a = Cloud.demo[isAdminPage ? 'admin' : 'peserta'];
+        wrap.querySelector('#lEmail').value = a.email;
+        wrap.querySelector('#lPw').value = a.password;
+        wrap.querySelector('#authForm').requestSubmit();
+      });
       wrap.querySelector('#toReg')?.addEventListener('click', () => { mode = 'register'; draw(); });
       wrap.querySelector('#authForm').onsubmit = async e => {
         e.preventDefault();
@@ -652,7 +669,7 @@ function screenHome() {
     </div>
     <div class="puzzle" aria-hidden="true"><span>2</span><span>4</span><span>8</span><span>16</span><b>?</b></div>
     <ol class="steps">
-      <li><h2>Masuk</h2><p>Pakai akun peserta Anda, atau daftar dulu bila belum punya.</p></li>
+      <li><h2>Masuk</h2><p>${Cloud.demo ? 'Pakai akun peserta contoh yang tersedia di halaman masuk.' : 'Pakai akun peserta Anda, atau daftar dulu bila belum punya.'}</p></li>
       <li><h2>Masukkan kode</h2><p>Kode voucher diberikan oleh penyelenggara tes.</p></li>
       <li><h2>Kerjakan</h2><p>Jawaban tersimpan selama Anda mengerjakan.</p></li>
     </ol>
@@ -679,6 +696,7 @@ function screenAdminDashboard() {
   function redraw() {
     const tests = Object.values(db.tests);
     wrap.innerHTML = `
+      ${demoNote()}
       <div class="page-header">
         <div><h1 class="page-title">Dasbor</h1></div>
         <div class="page-actions">
@@ -771,6 +789,7 @@ function screenAdminParticipants() {
       <div class="page-header">
         <div><h1 class="page-title">Kelola Peserta</h1></div>
       </div>
+      ${demoNote()}
       <div class="card" style="margin-bottom:var(--sp-5);">
         <h3 style="font-size:var(--text-lg);margin:0 0 var(--sp-1);">Buat akun peserta baru</h3>
         <p class="text-sm text-secondary" style="margin:0 0 var(--sp-4);">Admin dapat membuatkan akun langsung tanpa peserta perlu mendaftar sendiri.</p>
@@ -871,7 +890,8 @@ function screenAdminParticipantProfile() {
   root.appendChild(wrap);
   const user = db.users[state.email];
   if (!user) {
-    wrap.innerHTML = `<button class="btn btn-ghost" onclick="go('adminParticipants')">‹ Kembali</button><div class="empty"><p>Akun tidak ditemukan.</p></div>`;
+    wrap.innerHTML = '<button class="btn btn-ghost" id="back">‹ Kembali</button><div class="empty"><p>Akun tidak ditemukan.</p></div>';
+    wrap.querySelector('#back').onclick = () => go('adminParticipants');
     return;
   }
   const rows = [];
@@ -1567,7 +1587,7 @@ function screenAdminCreateTest() {
               </div>
               ${op.image ? `
               <div class="img-preview" data-drop="o:${si}.${qi}.${oi}" title="Seret atau tempel gambar baru untuk mengganti">
-                <img src="${op.image}" alt="Pilihan ${String.fromCharCode(65+oi)}">
+                <img src="${safeImg(op.image)}" alt="Pilihan ${String.fromCharCode(65+oi)}">
                 <button type="button" class="btn btn-secondary btn-sm" data-rm-optimg="${si}.${qi}.${oi}">Hapus gambar</button>
               </div>` : dropZone('o:' + si + '.' + qi + '.' + oi, 'Klik pilihan ini lalu Ctrl+V, atau seret gambar. Beberapa gambar sekaligus mengisi pilihan berikutnya.')}
               <input class="form-field" type="text" data-q-opt="${si}.${qi}.${oi}" value="${esc(op.text||'')}" placeholder="Teks pilihan (opsional jika sudah ada gambar)">
@@ -1637,7 +1657,7 @@ function screenAdminCreateTest() {
             <label class="form-label">Gambar soal (opsional)</label>
             ${qq.image ? `
             <div class="img-preview" style="margin-bottom:var(--sp-2);">
-              <img src="${qq.image}" alt="Gambar soal">
+              <img src="${safeImg(qq.image)}" alt="Gambar soal">
               <button type="button" class="btn btn-secondary btn-sm" data-rm-img="${si}.${qi}">Hapus gambar</button>
             </div>` : ''}
             ${dropZone('q:' + si + '.' + qi, 'Klik area soal ini, lalu tekan Ctrl+V — atau seret gambarnya ke sini.')}
@@ -2101,8 +2121,10 @@ function screenAdminResultDetail() {
 }
 
 function renderAnswerReview(q, qi, given) {
+  if (q.type === 'essay') given = given == null ? '' : String(given);
+  else if (q.type === 'multi') given = Array.isArray(given) ? given : [];
   const imgHtml = q.image
-    ? `<img src="${q.image}" style="max-width:180px;max-height:130px;object-fit:cover;border-radius:var(--radius);border:1px solid var(--border);display:block;margin:var(--sp-2) 0;" alt="Gambar soal">`
+    ? `<img src="${safeImg(q.image)}" style="max-width:180px;max-height:130px;object-fit:cover;border-radius:var(--radius);border:1px solid var(--border);display:block;margin:var(--sp-2) 0;" alt="Gambar soal">`
     : '';
   const head = `<div class="text-sm" style="margin-bottom:var(--sp-1);">${qi+1}. ${esc(q.q)}<span class="type-badge">${TYPE_LABEL[q.type]}</span></div>${imgHtml}`;
   let body = '';
@@ -2124,7 +2146,7 @@ function renderAnswerReview(q, qi, given) {
       ${!ok ? ` · Benar: ${corrArr.map(i => esc(optText(q.opts[i], i))).join(', ')}` : ' · ✓ Benar'}
     </div>`;
   } else if (q.type === 'scale') {
-    body = `<div class="text-sm text-secondary">Nilai: ${given != null ? `${given}/5` : '(tidak dijawab)'} <em>(tidak dinilai otomatis)</em></div>`;
+    body = `<div class="text-sm text-secondary">Nilai: ${given != null ? `${esc(given)}/5` : '(tidak dijawab)'} <em>(tidak dinilai otomatis)</em></div>`;
   } else if (q.type === 'essay') {
     const hasKey = q.answerKey?.trim();
     if (hasKey) {
@@ -2152,7 +2174,7 @@ async function screenParticipantEntry() {
     <div id="mine" class="narrow" aria-live="polite"><p class="text-secondary" style="margin:0 0 var(--sp-5);">Memuat tes Anda…</p></div>
     <form class="card narrow" id="codeForm" style="margin-top:0;" novalidate>
       <h2 style="font-size:var(--text-xl);margin:0 0 var(--sp-1);">Masukkan kode voucher</h2>
-      <p class="text-sm text-secondary" style="margin:0 0 var(--sp-4);">Kode 6 karakter ini diberikan oleh penyelenggara tes.</p>
+      <p class="text-sm text-secondary" style="margin:0 0 var(--sp-4);">${Cloud.demo ? 'Untuk mencoba, pakai kode DEMO01.' : 'Kode 6 karakter ini diberikan oleh penyelenggara tes.'}</p>
       <div class="form-group" style="margin-bottom:var(--sp-4);">
         <label class="form-label" for="pcode">Kode voucher</label>
         <input class="form-field code-input" type="text" id="pcode" placeholder="7XQK2M" autocomplete="off" autocapitalize="characters" spellcheck="false">
@@ -2248,13 +2270,14 @@ function screenParticipantConsent() {
       <p class="text-sm text-secondary" style="margin:0 0 var(--sp-4);">Sebelum mulai, bacalah ketentuan pengawasan berikut.</p>
       <ul class="rules">
         <li>Tes terdiri dari <strong>${t.sections.length} bagian</strong>${t.sections.some(x => x.kind === 'example') ? ` (termasuk ${t.sections.filter(x => x.kind === 'example').length} bagian contoh soal yang tidak dinilai)` : ''}, ${t.showTimer === false ? 'masing-masing dengan batas waktu tersendiri (sisa waktu tidak ditampilkan).' : t.sections.some(x => x.untimed) ? 'sebagian dengan batas waktu sendiri.' : 'masing-masing dengan batas waktu sendiri.'}</li>
-        <li>Kamera mengambil gambar setiap <strong>${fmtSnapInterval(t)}</strong> selama tes berlangsung.</li>
+        <li>${Cloud.demo ? 'Dalam mode demo, kamera hanya menampilkan pratinjau. <strong>Tidak ada foto yang disimpan.</strong>' : `Kamera mengambil gambar setiap <strong>${fmtSnapInterval(t)}</strong> selama tes berlangsung.`}</li>
+        ${Cloud.demo ? '<li>Jawaban Anda bisa dibaca siapa pun lewat akun admin contoh. Jangan menulis data pribadi.</li>' : ''}
         <li>Jangan berpindah tab atau aplikasi lain. Setiap perpindahan terdeteksi sebagai pelanggaran. ${maxViolationsOf(t) > 0 ? `Pada pelanggaran ke-${maxViolationsOf(t)}, <strong>tes ditutup otomatis</strong> dan jawaban yang sudah ada tersimpan.` : 'Pelanggaran dicatat dan dilihat oleh penyelenggara.'}</li>
         <li>Jika waktu satu bagian habis, jawaban tersimpan dan tes lanjut ke bagian berikutnya.</li>
         <li>${t.showScore ? 'Skor akhir ditampilkan setelah tes selesai.' : 'Skor tidak ditampilkan ke peserta — hasil akan diinformasikan oleh penyelenggara.'}</li>
       </ul>
       <div id="camStatus" class="note note-warn" style="margin-bottom:var(--sp-4);">
-        Kamera dipakai untuk mengambil foto berkala selama tes. Browser akan meminta izin setelah Anda menekan tombol di bawah.
+        ${Cloud.demo ? 'Kamera hanya untuk pratinjau.' : 'Kamera dipakai untuk mengambil foto berkala selama tes.'} Browser akan meminta izin setelah Anda menekan tombol di bawah.
       </div>
       <button class="btn btn-primary btn-block" id="startBtn">Lanjut</button>
     </div>
@@ -2558,7 +2581,7 @@ function screenParticipantTest() {
   examCtx = ctx;
 
   /* Bar dan kontrol berada di luar area soal, jadi tidak menutupi jawaban dan tidak ikut diperbesar. */
-  const camNote = preview ? '' : ctx.stream ? `Kamera aktif, foto setiap ${fmtSnapInterval(t)}` : 'Tanpa kamera';
+  const camNote = preview ? '' : ctx.stream ? Cloud.demo ? 'Demo: foto tidak disimpan' : `Kamera aktif, foto setiap ${fmtSnapInterval(t)}` : 'Tanpa kamera';
   const bar = document.createElement('header');
   bar.className = 'exam-bar';
   bar.innerHTML = `<div class="exam-bar__in">
@@ -2727,7 +2750,7 @@ function screenParticipantTest() {
   function questionBody(sec, q, qi, label) {
     return `
       <div class="q-num">${sec.kind === 'example' ? '<span class="badge">Contoh soal · tidak dinilai</span> ' : ''}${label}</div>
-      ${q?.image ? `<img class="q-image" src="${q.image}" alt="Gambar soal">` : ''}
+      ${q?.image ? `<img class="q-image" src="${safeImg(q.image)}" alt="Gambar soal">` : ''}
       ${q?.q ? `<p class="q-text">${esc(q.q)}</p>` : ''}
       <div>${answerBody(sec, q, qi)}</div>
       ${sec.kind === 'example' ? `<div data-fb>${exampleFeedback(q, ctx.answers[ctx.secIndex][qi])}</div>` : ''}`;
@@ -2892,7 +2915,7 @@ function screenParticipantTest() {
 
   /* Webcam snapshot loop */
   clearInterval(snapTimer);
-  if (ctx.stream) {
+  if (ctx.stream && !Cloud.demo) {
     const rawSec = t.snapshotSec ?? (t.snapshotMinutes ?? 3) * 60;
     const ms = Math.max(1, rawSec) * 1000;
     snapTimer = setInterval(() => {

@@ -13,6 +13,12 @@ Platform psikotes daring. Situs statis di Vercel, dengan login, data, dan foto k
 
 `js/config.js` hanya berisi alamat dan kunci *publishable*, yang memang boleh terlihat. Jangan pernah menaruh *service_role* / *secret key* di repo ini.
 
+## Mode demo
+
+Situs ini sekarang berjalan dalam **mode demo**: akun `admin@ruangtes.id` dan `peserta@ruangtes.id` terbuka untuk umum. Karena itu tidak boleh ada data atau alat tes asli di dalamnya. Foto kamera tidak disimpan, kedua akun terkunci, dan isinya dikembalikan setiap pukul 02.10 WIB.
+
+Untuk memasang mode demo: `1_skema.sql`, lalu `5_mode_demo.sql`. Cara keluar dari mode demo ada di awal berkas itu; setelah keluar, ikuti "Pindah dari versi lama" untuk memakai data asli.
+
 ## Memasang dari awal
 
 1. Buat project di https://supabase.com, lalu jalankan `supabase/1_skema.sql` di **SQL Editor**.

@@ -34,6 +34,7 @@
     test_not_open:       'Tes ini belum dibuka.',
     test_closed:         'Tes ini sudah ditutup.',
     attempt_not_found:   'Pengerjaan ini tidak ditemukan. Hubungi penyelenggara.',
+    demo_locked:         'Akun contoh dipakai bersama, jadi tidak bisa diubah atau dihapus.',
     cannot_delete_admin: 'Akun admin tidak bisa dihapus dari sini.',
   };
 
@@ -197,6 +198,7 @@
 
   window.Cloud = {
     configured: !!(BASE && KEY),
+    demo: cfg.demo || null,
     get signedIn() { return !!session; },
     message, profile, signIn, signUp, signOut, createUser, rpc,
     changePassword: password => authed('PUT', '/auth/v1/user', { body: { password } }),

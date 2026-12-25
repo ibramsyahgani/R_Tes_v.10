@@ -64,7 +64,31 @@ create index if not exists attempts_email on public.attempts (email);
 create unique index if not exists attempts_one_running
   on public.attempts (code, user_id) where submitted_at is null;
 
+-- Mode demo (lihat 5_mode_demo.sql). Mati secara bawaan.
+create table if not exists private.settings (one boolean primary key default true check (one), demo boolean not null default false);
+insert into private.settings default values on conflict do nothing;
+
 -- ── Fungsi internal ──────────────────────────────────────────────
+create or replace function private.is_demo() returns boolean
+language sql stable security definer set search_path = '' as $$ select coalesce((select demo from private.settings), false) $$;
+
+create or replace function private.is_demo_account(p_email text) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select private.is_demo() and lower(p_email) in ('admin@ruangtes.id', 'peserta@ruangtes.id') $$;
+
+-- Akun contoh dipakai bersama, jadi email dan kata sandinya tidak boleh diganti pengunjung.
+create or replace function private.lock_demo_account() returns trigger
+language plpgsql security definer set search_path = '' as $$
+begin
+  if private.is_demo_account(old.email) and (new.encrypted_password is distinct from old.encrypted_password or new.email is distinct from old.email
+     or new.email_change is distinct from old.email_change) then
+    raise exception 'demo_locked';
+  end if;
+  return new;
+end $$;
+drop trigger if exists ruangtes_lock_demo on auth.users;
+create trigger ruangtes_lock_demo before update on auth.users for each row execute function private.lock_demo_account();
+
 create or replace function private.is_admin() returns boolean
 language sql stable security definer set search_path = '' as $$
   select exists (select 1 from public.profiles where id = (select auth.uid()) and role = 'admin');
@@ -251,13 +275,14 @@ begin
   return jsonb_build_object(
     'invited', (select coalesce(jsonb_agg(jsonb_build_object('code', t.code, 'title', t.data -> 'title', 'date', t.data -> 'date',
           'startAt', t.data -> 'startAt', 'endAt', t.data -> 'endAt',
-          'done', exists (select 1 from public.attempts a where a.code = t.code and a.email = me.email and a.submitted_at is not null))
+          'done', not private.is_demo_account(me.email) and exists (select 1 from public.attempts a where a.code = t.code and a.email = me.email and a.submitted_at is not null))
           order by i.invited_at desc), '[]'::jsonb)
         from public.invites i join public.tests t using (code) where i.email = me.email),
     'running', (select coalesce(jsonb_agg(private.attempt_state(t.data, a) - 'answers' || jsonb_build_object(
           'title', t.data -> 'title', 'showTimer', t.data -> 'showTimer', 'sections', jsonb_array_length(t.data -> 'sections'))
           order by a.started_at desc), '[]'::jsonb)
-        from public.attempts a join public.tests t using (code) where a.user_id = me.id and a.submitted_at is null));
+        from public.attempts a join public.tests t using (code) where a.user_id = me.id and a.submitted_at is null
+          and not (private.is_demo_account(me.email) and a.saved_at < now() - interval '10 minutes')));
 end $$;
 
 create or replace function public.open_test(p_code text) returns jsonb
@@ -276,6 +301,10 @@ declare me public.profiles := private.me(); t public.tests; a public.attempts; r
 begin
   select * into t from public.tests where code = upper(btrim(p_code));
   if t.code is null then raise exception 'test_not_found'; end if;
+  -- Akun contoh: pengerjaan yang ditinggalkan pengunjung sebelumnya tidak diwariskan ke pengunjung berikutnya.
+  if private.is_demo_account(me.email) then
+    delete from public.attempts where user_id = me.id and submitted_at is null and saved_at < now() - interval '10 minutes';
+  end if;
   select * into a from public.attempts where code = t.code and user_id = me.id and submitted_at is null;
   if a.id is null then
     if private.now_ms() < (t.data ->> 'startAt')::numeric then raise exception 'test_not_open'; end if;
@@ -332,7 +361,8 @@ end $$;
 -- Jalur file: {user_id}/{attempt_id}/{nama}.jpg
 create or replace function private.may_upload(p_name text) returns boolean
 language sql stable security definer set search_path = '' as $$
-  select exists (select 1 from public.attempts a
+  -- Mode demo tidak menyimpan foto siapa pun: admin contoh bisa dibuka semua orang.
+  select not private.is_demo() and exists (select 1 from public.attempts a
     where a.user_id = (select auth.uid())
       and p_name ~ ('^' || a.user_id || '/' || a.id || '/[0-9]{1,16}\.jpg$')
       and (a.submitted_at is null or a.submitted_at > now() - interval '30 minutes')
@@ -358,9 +388,9 @@ drop policy if exists "snapshots admin delete" on storage.objects;
 create policy "snapshots upload" on storage.objects for insert to authenticated
   with check (bucket_id = 'snapshots' and private.may_upload(name));
 create policy "snapshots admin read" on storage.objects for select to authenticated
-  using (bucket_id = 'snapshots' and (select private.is_admin()));
+  using (bucket_id = 'snapshots' and (select private.is_admin()) and not (select private.is_demo()));
 create policy "snapshots admin delete" on storage.objects for delete to authenticated
-  using (bucket_id = 'snapshots' and (select private.is_admin()));
+  using (bucket_id = 'snapshots' and (select private.is_admin()) and not (select private.is_demo()));
 
 -- ── Fungsi untuk admin ───────────────────────────────────────────
 -- Akun siap pakai tanpa email konfirmasi. Kata sandi disimpan sebagai hash bcrypt.
@@ -397,6 +427,7 @@ begin
   select * into p from public.profiles where id = p_id;
   if p.id is null then return; end if;
   if p.role = 'admin' then raise exception 'cannot_delete_admin'; end if;
+  if private.is_demo_account(p.email) then raise exception 'demo_locked'; end if;
   delete from public.invites where email = p.email;
   delete from auth.users where id = p_id;
 end $$;
@@ -416,6 +447,7 @@ create or replace function public.admin_photo_paths(p_ids uuid[]) returns text[]
 language plpgsql stable security definer set search_path = '' as $$
 begin
   if not private.is_admin() then raise exception 'forbidden' using errcode = '42501'; end if;
+  if private.is_demo() then return '{}'; end if;
   return (select coalesce(array_agg(p), '{}') from (
     select name p from storage.objects where bucket_id = 'snapshots' and split_part(name, '/', 2) = any (p_ids::text[])
     union
@@ -453,7 +485,8 @@ create policy "admin" on public.invites  for all to authenticated using ((select
 create policy "admin" on public.attempts for all to authenticated using ((select private.is_admin())) with check ((select private.is_admin()));
 
 revoke all on all functions in schema private from public, anon, authenticated;
-grant execute on function private.is_admin(), private.may_upload(text) to authenticated;
+revoke all on all tables in schema private from public, anon, authenticated;
+grant execute on function private.is_admin(), private.is_demo(), private.may_upload(text) to authenticated;
 revoke all on function public.my_tests(), public.open_test(text), public.start_attempt(text),
   public.save_attempt(uuid, int, boolean, jsonb, int), public.finish_attempt(uuid, int, jsonb, int, boolean),
   public.add_photo(uuid, text, bigint), public.admin_delete_user(uuid), public.admin_set_password(uuid, text), public.admin_photo_paths(uuid[]), public.admin_create_user(text, text, text) from public, anon;
